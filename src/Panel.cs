@@ -1,0 +1,442 @@
+using System;
+using System.IO;
+using System.Diagnostics;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Interop;
+using System.Windows.Markup;
+using System.Windows.Media;
+using System.Windows.Media.Animation;
+using System.Windows.Threading;
+using Path=System.IO.Path;
+using Forms=System.Windows.Forms;
+using Microsoft.Win32;
+
+namespace AirPulse;
+internal sealed partial class Panel : Window
+{
+    readonly Grid view;
+    readonly Radio radio=new();
+    readonly Tracker track=new();
+    readonly BatteryAlerts alerts=new();
+    readonly Callout[] labels={new(0,"Left"),new(1,"Right"),new(2,"Case"),new(3,"Battery")};
+    const int CompactHeight=466;
+    int sideSpace,headerExtra,titleExtra,settingsWidth=472;
+    bool Editing=>Get<StackPanel>("Settings").Visibility==Visibility.Visible;
+    int DesignWidth=>view!=null&&Editing?settingsWidth:472+sideSpace*2;
+    int DesignHeight=>Editing?EditorHeight():CompactHeight+headerExtra+titleExtra;
+    int EditorHeight(){
+        var frame=Get<Grid>("PageFrame");
+        // Flush changes in nested tab controls before measuring the entire
+        // settings page, including its header and bottom action row.
+        frame.UpdateLayout();
+        frame.Measure(new Size(settingsWidth,double.PositiveInfinity));
+        return (int)Math.Ceiling(frame.DesiredSize.Height+2);
+    }
+    PairedDevice? paired;
+    string? lastDevice,lastName;
+    ushort lastProduct;
+    PairedDevice[]? inventory;
+    string? DeviceName(ushort product){
+        if(paired is PairedDevice current&&!string.IsNullOrWhiteSpace(current.Name))return current.Name;
+        if(!string.IsNullOrWhiteSpace(lastName)&&(product==0||product==lastProduct))return lastName;
+        if(inventory==null)return null;
+        string? match=null;
+        foreach(var device in inventory){
+            if(product!=0&&device.Product!=product||paired.HasValue&&device.Id!=paired.Value.Id)continue;
+            if(match!=null)return null; // No reliable mapping among identical pairs.
+            match=device.Name;
+        }
+        return match;
+    }
+    readonly Studio studio;
+    bool lost;
+    bool Showing=>first.Open;
+    readonly DispatcherTimer timer=new(){Interval=TimeSpan.FromSeconds(1)};
+    readonly string file=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"AirPulse","preferences.txt");
+    readonly string[] modes={"Lower earbud","Left earbud","Right earbud","Case"};
+    readonly FirstFrame first;
+    HoverCard? hover;
+    TrayMenu? previewMenu;
+    Popup? popup,notification;
+    TrayMenu? menu;
+    bool linking;
+    readonly ConnectedPods connection=new();
+    Surface? surface;
+    bool refreshSurface;
+    int repairStage;
+    bool connected;
+    long recover;
+    readonly ScanHealth health=new();
+    DateTime sessionBoundary;
+    static long Now=>Stopwatch.GetTimestamp();
+    static long After(int seconds)=>Now+Stopwatch.Frequency*seconds;
+    internal string? GlassError;
+    readonly Grid scene;
+    readonly bool preview;
+    bool listening,initiallyHidden,trayReady;
+    bool AllowPopup=>!initiallyHidden&&options[Preferences.Popup]==1;
+    Tray? tray;
+    readonly Model model;
+    string? failure;
+    bool exiting;
+    bool Animates=>options[4]==1&&SystemParameters.ClientAreaAnimation&&Showing;
+    T Get<T>(string name) where T:class =>(T)view.FindName(name);
+    Button Btn(string name)=>Get<Button>(name);
+    TextBlock Text(string name)=>Get<TextBlock>(name);
+
+    internal Panel(bool testing=false)
+    {
+        preview=testing;
+        Title="AirPulse";ShowActivated=false;
+        using(var icon=Model.Resource("App.ico"))Icon=System.Windows.Media.Imaging.BitmapFrame.Create(icon,System.Windows.Media.Imaging.BitmapCreateOptions.None,System.Windows.Media.Imaging.BitmapCacheOption.OnLoad);
+        WindowStyle=WindowStyle.None;
+        ResizeMode=ResizeMode.NoResize;
+        ShowInTaskbar=false;
+        Topmost=!testing;
+        Background=Brushes.Transparent;
+        Width=472;Height=CompactHeight;
+        UseLayoutRounding=true;
+        using(var stream=Model.Resource("Panel.xaml")) view=(Grid)XamlReader.Load(stream);
+        Typefaces.Configure(view);
+        Typefaces.Configure((ToolTip)view.Resources["CaseHint"]);
+        Content=view;
+        first=new FirstFrame(this,view,()=>surface);
+        first.Revealed+=()=>Dispatcher.BeginInvoke(DispatcherPriority.ContextIdle,new Action(CheckSurface));
+        studio=new Studio(Get<Grid>("Studio"));
+        labels[2].Info.ToolTip=view.Resources["CaseHint"];
+        scene=Get<Grid>("Scene");
+        model=new Model(scene);
+        foreach(var badge in labels)Get<Canvas>("Labels").Children.Add(badge);
+        model.Arrived+=PlaceLabels;
+        scene.SizeChanged+=(_,_)=>PlaceLabels();
+        Get<Border>("Noise").Background=Glass.Grain();
+        Get<Grid>("Header").MouseLeftButtonDown+=(_,e)=>{
+            if(e.ButtonState==MouseButtonState.Pressed){e.Handled=true;DragMove();RememberPosition();}
+        };
+        Btn("Close").Click+=(_,_)=>Conceal();
+        Btn("Gear").Click+=(_,_)=>Settings(Get<Grid>("Home").IsVisible);
+        Btn("Done").Click+=(_,_)=>Settings(false);
+        Btn("TrayMode").Click+=(_,_)=>{options[3]=(options[3]+1)%4;Apply();Render();Save();};
+        InitSettings();
+        Get<StackPanel>("Settings").SizeChanged+=(_,_)=>{
+            if(!Editing||!Showing)return;
+            Dispatcher.BeginInvoke(DispatcherPriority.Loaded,new Action(()=>{
+                if(!exiting&&Showing&&Editing&&Math.Abs(view.Height-EditorHeight())>.5)Place();
+            }));
+        };
+        BindValue("Alpha",0,Apply);BindValue("Blur",1,Apply);BindValue("Grain",2,Apply);
+        void Escape(object sender,KeyEventArgs e){
+            if((Keyboard.Modifiers&ModifierKeys.Control)!=0&&(e.Key==Key.D0||e.Key==Key.NumPad0)){e.Handled=true;ResetSizes();return;}
+            if(e.Key==Key.Escape){e.Handled=true;if(Get<StackPanel>("Settings").IsVisible)Settings(false);else Conceal();}}
+        PreviewKeyDown+=Escape;view.PreviewKeyDown+=Escape;
+        SourceInitialized+=(_,_)=>{
+            HwndSource.FromHwnd(new WindowInteropHelper(this).Handle).AddHook(DisplayMessage);
+            try{surface=new Surface(this,view);}
+            catch(Exception e){GlassError=e.Message; if(Content==null&&PresentationSource.FromVisual(view)==null)Content=view;}
+            Get<Border>("Noise").Background=Glass.Grain(VisualTreeHelper.GetDpi(this).DpiScaleX);
+            Apply();
+        };
+        DpiChanged+=(_,e)=>{
+            refreshSurface=true;
+            Get<Border>("Noise").Background=Glass.Grain(e.NewDpi.DpiScaleX);
+            Dispatcher.BeginInvoke(new Action(()=>{if(Showing&&!exiting){RememberPosition();Place();}}));
+        };
+        Closing+=(_,e)=>{if(!exiting){e.Cancel=true;Conceal();}};
+        timer.Tick+=(_,_)=>{
+            CheckSurface();
+            long tick=Now;
+            bool stalled=health.Check(tick,radio.Count,(connected||Showing)&&radio.Status=="Started"&&!radio.Starting);
+            if(!radio.Starting&&tick>=recover&&(stalled||radio.Status=="Aborted"||radio.Status=="Stopped")){
+                recover=After(3);radio.Start(true);
+            }
+
+            Render();
+        };
+        radio.Reading+=(s,id,rssi,received)=>Dispatcher.BeginInvoke(new Action(()=>{
+            var now=DateTime.UtcNow;
+            var old=track.CurrentAt(now);var pose=track.Pose;
+            if(exiting||received<sessionBoundary)return;
+            // A seated transmitter often has a different address from the audio bud.
+            // Route the lid independently of the battery address hand-off.
+            bool edge=(aap.Active||aap.FreshLid(now)||aap.FreshEvidence(now))&&s.Model==ProductId&&aap.Lid(s,received);
+            if(!track.Accept(s,id,rssi,received)){
+                if(edge)Render();
+                return;
+            }
+            bool changed=failure!=null||old!=track.CurrentAt(now)||pose!=track.Pose;
+            failure=null;
+            if(edge||changed)Render();
+            CheckAlert(aap.Merge(s with{Pose=track.Pose},ProductId,track.Pose),now);
+        }));
+        connection.Inventory+=devices=>Dispatcher.BeginInvoke(new Action(()=>{
+            if(exiting)return;
+            inventory=devices;Render();
+        }));
+        connection.Enumerated+=()=>Dispatcher.BeginInvoke(new Action(()=>initiallyHidden=false));
+        connection.Changed+=device=>Dispatcher.BeginInvoke(new Action(()=>DeviceChanged(device)));
+        radio.Error+=reason=>Dispatcher.BeginInvoke(new Action(()=>{
+            if(exiting)return;
+            if(radio.Status!="Started")failure=reason;
+            Render();
+        }));
+        radio.ScanStarted+=(id,ms,ok)=>Dispatcher.BeginInvoke(new Action(()=>{
+            if(exiting)return;
+            if(ok&&failure!=null){failure=null;Render();}
+        }));
+        Render();
+    }
+    Sample ForPopup(){
+        var now=DateTime.UtcNow;
+        return ForDisplay(now);
+    }
+    Popup BatteryPopup=>popup??=new Popup(model,options,()=>{
+        if(Get<StackPanel>("Settings").Visibility==Visibility.Visible)Settings(false);
+        Present();
+    },point=>Showing&&Get<StackPanel>("Settings").IsVisible&&WindowLayout.Rect(this).Contains(point));
+    void PreviewPosition()=>BatteryPopup.Present(ForPopup(),true);
+    void DeviceChanged(PairedDevice? next){
+        if(exiting||paired==next)return;
+        bool switching=next.HasValue&&lastDevice!=null&&next.Value.Id!=lastDevice;
+        if(switching){remembered=default;aap.Reset();notification?.Dismiss();alerts.Reset();sessionBoundary=DateTime.UtcNow;popup?.Dismiss();}
+        paired=next;
+        if(next is PairedDevice device){
+            track.Select(device.Product,switching);
+            if(switching||!string.IsNullOrWhiteSpace(device.Name))lastName=device.Name;
+            lastDevice=device.Id;
+            lastProduct=device.Product!=0?device.Product:track.Product;
+        }
+        if(connected!=next.HasValue)ConnectionChanged(next.HasValue);
+        else{
+            Render();
+            if(switching&&AllowPopup)BatteryPopup.Present(ForPopup(),false);
+        }
+    }
+    void ConnectionChanged(bool on){
+        if(exiting||connected==on)return;
+        connected=on;lost=!on;
+        if(on){
+            if(listening){
+                if(radio.Status!="Started"&&!radio.Starting)Scan();
+            }
+            Render();
+            if(AllowPopup&&notification?.WarningActive!=true)BatteryPopup.Present(ForPopup(),false);
+        }else{
+            sessionBoundary=DateTime.UtcNow;
+            track.EndSession();popup?.Dismiss();
+        }
+        Render();
+    }
+    async void Link(bool desired){
+        if(linking||connected==desired||exiting)return;
+        linking=true;Render();
+        try{
+            if(await System.Threading.Tasks.Task.Run(()=>AudioLink.Request(desired,lastName))){
+                for(int i=0;i<32&&!exiting&&connected!=desired;i++)await System.Threading.Tasks.Task.Delay(250);
+            }
+            if(!exiting&&connected!=desired){
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("ms-settings:bluetooth"){UseShellExecute=true});
+            }
+        }catch(Exception e){if(!exiting)Error(e);}
+        finally{linking=false;if(!exiting)Render();}
+    }
+    TrayMenu ContextFlyout=>menu??=new TrayMenu(Link,()=>{Settings(true);Present();},Quit,options);
+    void OpenMenu(){
+        EndPreview();hover?.ParkPreview();
+        ContextFlyout.DeviceName=connected?model.Title:DeviceName(track.Product);
+        ContextFlyout.Present(connected,linking,options[4]==1,TrayBounds());
+    }
+    void SyncTray(){
+        if(!trayReady)return;
+        if(options[Preferences.TrayVisible]==1)tray??=new Tray(Toggle,OpenMenu,TrayHover){ShellPopup=()=>hover?.CheckTooltip()};
+        else{
+            hover?.ParkPreview();menu?.Dismiss();
+            tray?.Dispose();tray=null;
+        }
+    }
+    internal void Begin(bool startup)
+    {
+        initiallyHidden=startup&&options[Preferences.HiddenStartup]==1;
+        trayReady=true;
+        SyncTray();
+        SystemEvents.PowerModeChanged+=Power;
+        Listen();
+        native.Start(msg=>Dispatcher.BeginInvoke(new Action(()=>OnNative(msg))));
+        if(!initiallyHidden)Present();else {SetAnchor();first.Warm(Place);}
+        (hover??=new HoverCard(model,options)).Prewarm();
+        ContextFlyout.Prewarm();
+    }
+    void Listen(){
+        listening=true;timer.Start();connection.Start();Scan();
+    }
+    void Power(object sender,PowerModeChangedEventArgs args){
+        if(args.Mode==PowerModes.Resume)Dispatcher.BeginInvoke(new Action(()=>{if(!exiting){
+            refreshSurface=true;
+            connection.Start();Scan();
+        }}));
+    }
+    internal void Quit(){
+        if(exiting)return;
+        exiting=true;native.Dispose();
+        Save();
+        SystemEvents.PowerModeChanged-=Power;
+        listening=false;previewTimer.Stop();hover?.Close();previewMenu?.Close();popup?.Close();notification?.Close();menu?.Close();connection.Dispose();radio.Dispose();timer.Stop();tray?.Dispose();surface?.Dispose();
+        Close();Application.Current.Shutdown();
+    }
+    IntPtr DisplayMessage(IntPtr hwnd,int message,IntPtr wp,IntPtr lp,ref bool handled){
+        if(message is 0x007e or 0x031e)refreshSurface=true; // display or DWM reset
+        return IntPtr.Zero;
+    }
+    void RefreshContent(){
+        refreshSurface=false;
+        if(surface==null)return;
+        if(repairStage++==0){
+            try{surface.Rebuild(view);return;}
+            catch(Exception e)when(e is InvalidOperationException or System.ComponentModel.Win32Exception or System.Runtime.InteropServices.COMException){}
+        }
+        // If even a new layered target failed, keep the controls usable on
+        // the host itself. This fallback lasts only for this process.
+        surface.Dispose();surface=null;
+        GlassError="Layered surface unavailable";
+        Content=view;Apply();
+    }
+    void CheckSurface(){
+        if(exiting||surface==null||!Showing||first.Waiting||first.Entering||first.Cloaked||view.Opacity<.99)return;
+        if(!surface.Missing(Get<Grid>("Header"))){refreshSurface=false;repairStage=0;return;}
+        first.Park();
+        RefreshContent();
+        first.Reveal(Get<Grid>("Body"),()=>{Place();Render();},false);
+    }
+    internal void Present(){
+        if(exiting)return;
+        if(!Showing){
+            hover?.ParkPreview();
+            if(refreshSurface&&first.Parked)RefreshContent();
+            SetAnchor();
+            first.Reveal(Get<Grid>("Body"),()=>{Place();Render();},options[4]==1&&SystemParameters.ClientAreaAnimation,()=>Activate());
+        }else if(!first.Waiting)Activate();
+
+    }
+    void Conceal(){
+        if(!Showing)return;
+        first.Dismiss(Animates,Product);
+        Get<Grid>("Home").BeginAnimation(OpacityProperty,null);
+        Get<StackPanel>("Settings").BeginAnimation(OpacityProperty,null);
+        Save();EndPreview();
+    }
+    void FadeIn(UIElement element){
+        if(!Animates)return;
+        element.BeginAnimation(OpacityProperty,new DoubleAnimation(.2,1,TimeSpan.FromMilliseconds(225)){
+            FillBehavior=FillBehavior.Stop,EasingFunction=new CubicEase{EasingMode=EasingMode.EaseOut}});
+    }
+    void Toggle()=>Toggle((Keyboard.Modifiers&ModifierKeys.Control)!=0);
+    void Toggle(bool resetSizes){
+        hover?.ParkPreview();
+        if(resetSizes){ResetSizes();Present();return;}
+        if(Showing)Conceal();else Present();
+    }
+    void Settings(bool open)
+    {
+        Get<StackPanel>("Settings").Visibility=open?Visibility.Visible:Visibility.Collapsed;
+        Get<Grid>("Studio").Visibility=open?Visibility.Collapsed:Visibility.Visible;
+        Get<Grid>("Home").Visibility=open?Visibility.Collapsed:Visibility.Visible;
+        if(Showing)Place();
+        Btn("Gear").Content=open?"\uE72B":"\uE713";
+        Btn("Gear").ToolTip=open?"Back":"Settings";
+        FadeIn(open?Get<StackPanel>("Settings"):Get<Grid>("Home"));
+        if(!open){DeviceList(false);Save();EndPreview();}
+        Product();
+    }
+    void PlaceLabels(){
+        if(!model.Settled||scene.ActualWidth<1||scene.ActualHeight<1)return;
+        for(int i=0;i<labels.Length;i++){
+            if((i==3)!=model.Single){labels[i].Display(false,false);continue;}
+            var anchor=i==3?new Point(scene.ActualWidth/2,scene.ActualHeight-40):model.Anchor(i);
+            anchor.X+=sideSpace;
+            labels[i].Position(anchor,scene.ActualWidth+2*sideSpace,scene.ActualHeight);
+            labels[i].Display(true,Animates);
+        }
+    }
+    void Product(){
+        bool visible=(Showing||preview&&!IsLoaded)&&Get<Grid>("Home").Visibility==Visibility.Visible;
+        bool live=aap.Active||failure==null&&track.Live(DateTime.UtcNow);
+        // A closed case with both pods seated goes idle on this very packet.
+        // Classic audio may remain connected and the percentages are still valid.
+        bool stored=!model.Single&&DisplayPose is {Open:false,LeftInside:true,RightInside:true};
+        bool front=!stored&&(connected||live||track.HasPosition(DateTime.UtcNow)||aap.FreshLid(DateTime.UtcNow)||aap.FreshEvidence(DateTime.UtcNow));
+        model.Pose(visible,front,Animates,front?DisplayPose:default);
+        if(!front||!visible)foreach(var badge in labels)badge.Display(false,visible&&Animates);
+        var state=stored?LightState.Searching:connected||aap.Active?LightState.Connected:
+                  failure!=null||lost&&!live?LightState.Disconnected:
+                  front?LightState.Nearby:LightState.Searching;
+        studio.Update(visible,state,Animates,options[Preferences.Particles]==1,options[Preferences.Lighting]==1);
+        model.Update(visible,front,Animates);
+    }
+    void Apply(){
+        double blur=Get<Slider>("Blur").Value;
+        surface?.Set(blur,options[2]);
+        // Below the native blur floor only part of the window gets the
+        // composition tint. Keep the remaining sharp layer dark on bright desktops.
+        double lowTint=Math.Max(0,1-blur/36)*options[2]*.0038;
+        // Preserve the original range and taper its extra tint to zero at 100%.
+        lowTint*=Math.Min(1,(100-options[0])/16d);
+        double alpha=GlassError!=null||options[0]==0?1:1-options[0]*.01*(1-lowTint);
+        double radius=WindowCorners.Radius(options[Preferences.MainRound],CompactHeight);
+        WindowCorners.Paint(Get<Border>("Outline"),options,0,radius);
+        Get<Border>("Tint").CornerRadius=Get<Border>("Noise").CornerRadius=new CornerRadius(radius);
+        Get<Border>("Tint").Background=new SolidColorBrush(Color.FromArgb((byte)Math.Round(255*alpha),10,10,10));
+        Get<Border>("Noise").Opacity=options[2]*.0002;
+        Text("AlphaLabel").Text=options[0]+"%";
+        Text("BlurLabel").Text=GlassError==null?options[1]+"%":"Off";
+        Text("GrainLabel").Text=options[2]+"%";
+        Btn("TrayMode").Content=modes[options[3]];
+    }
+    void Scan(){
+        if(exiting)return;
+        recover=After(3);health.Reset(Now,radio.Count);
+        if(listening){
+            radio.Start(true);
+        }
+        Render();
+    }
+    void Render()
+    {
+        var now=DateTime.UtcNow;
+        var s=Reading(now);
+        var cached=ForDisplay(now);
+        ushort id=ProductId;
+        string? friendly=DeviceName(id);
+        // Wait for the paired-name lookup before falling back to the BLE catalogue.
+        string title=Devices.Title(friendly,inventory!=null||preview?id:(ushort)0);
+        model.Disconnected=!connected&&!aap.Active&&(!preview||inventory!=null||lost);
+        bool single=Devices.Lookup(id).Single;
+        if(single!=model.Single)foreach(var badge in labels)badge.Display(false,false);
+        model.Identify(title,single);
+        Lettering.Read(options,0).Mixed(Text("Product"),model.DisplayTitle,22);
+        Text("Product").ToolTip=title;
+        if(popup?.Displayed==true)popup.Update(cached);
+        if(menu?.Displayed==true){
+            menu.DeviceName=connected?model.Title:friendly;
+            menu.Update(connected,linking);
+        }
+        if(hover?.Displayed==true)hover.Update(cached,cached);
+        if(Showing||preview&&!IsLoaded){
+            var p=DisplayPose;
+            labels[0].Set(cached.Left,p.Open==true&&p.LeftInside&&s.Left.Charging);
+            labels[1].Set(cached.Right,p.Open==true&&p.RightInside&&s.Right.Charging);
+            labels[2].Set(cached.Case);labels[3].Set(cached.Unit);
+        }
+        Product();
+        if(model.Settled&&Showing&&!Editing)PlaceLabels();
+        int mode=options[3];
+        var levels=s.VisibleLevels;
+        int? level=levels.Unit.Level??(mode switch{1=>levels.Left.Level,2=>levels.Right.Level,3=>levels.Case.Level,_=>levels.Minimum});
+        bool prior=level==null;
+        if(prior){
+            var priorLevels=Reading(now,true).VisibleLevels;
+            level=single?priorLevels.Unit.Level:mode switch{1=>priorLevels.Left.Level,2=>priorLevels.Right.Level,3=>null,_=>priorLevels.Minimum};
+        }
+        tray?.Update(level,options[Preferences.TrayFont],options[Preferences.TraySize]);
+    }
+}

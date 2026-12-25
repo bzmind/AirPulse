@@ -1,0 +1,27 @@
+Add-Type -AssemblyName System.Drawing
+$bmp=[Drawing.Bitmap]::new(256,256)
+$g=[Drawing.Graphics]::FromImage($bmp)
+$g.SmoothingMode='AntiAlias'
+$path=[Drawing.Drawing2D.GraphicsPath]::new()
+$path.AddArc(4,4,125,125,180,90)
+$path.AddArc(127,4,125,125,270,90)
+$path.AddArc(127,127,125,125,0,90)
+$path.AddArc(4,127,125,125,90,90)
+$path.CloseFigure()
+$g.FillPath([Drawing.Brushes]::Black,$path)
+$outline=[Drawing.Pen]::new([Drawing.Color]::FromArgb(100,100,100),4)
+$g.DrawPath($outline,$path)
+$outline.Dispose()
+$p=[Drawing.Pen]::new([Drawing.Color]::White,19)
+$p.StartCap=$p.EndCap='Round'
+foreach($x in 0..4){$h=@(12,38,70,38,12)[$x];$g.DrawLine($p,(58+35*$x),(128-$h),(58+35*$x),(128+$h))}
+$buf=[IO.MemoryStream]::new()
+$bmp.Save($buf,[Drawing.Imaging.ImageFormat]::Png)
+$w=[IO.BinaryWriter]::new([IO.File]::Create("$PWD\src\Assets\App.ico"))
+$w.Write([byte[]](0,0,1,0,1,0,0,0,0,0,1,0,32,0))
+$w.Write([int]$buf.Length)
+$w.Write([int]22)
+$w.Write($buf.ToArray())
+$w.Close()
+$bmp.Dispose()
+$g.Dispose()

@@ -1,0 +1,75 @@
+using System;
+using System.Windows;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Runtime.InteropServices;
+namespace AirPulse;
+
+internal sealed class Surface : IDisposable
+{
+    [DllImport("dwmapi.dll")]static extern int DwmExtendFrameIntoClientArea(IntPtr hwnd,ref Margin margin);
+    [StructLayout(LayoutKind.Sequential)]struct Margin{ public int L,R,T,B; }
+    [DllImport("user32.dll")]static extern bool SetWindowPos(IntPtr hwnd,IntPtr after,int x,int y,int w,int h,uint flags);
+    [DllImport("user32.dll")]static extern IntPtr WindowFromPoint(System.Drawing.Point point);
+    HwndSource child;
+    readonly Backdrop backdrop;
+    readonly Window host;
+    internal Surface(Window host,FrameworkElement content){
+        this.host=host;
+        var hwnd=new WindowInteropHelper(host).Handle;
+        var m=new Margin{L=-1};
+        DwmExtendFrameIntoClientArea(hwnd,ref m);
+        HwndSource.FromHwnd(hwnd).CompositionTarget.BackgroundColor=Colors.Transparent;
+        backdrop=new Backdrop(hwnd);
+        child=CreateChild(hwnd);
+        host.Content=null;
+        child.RootVisual=content;
+        host.SizeChanged+=Resize;
+        host.DpiChanged+=Dpi;
+        Resize(null,null);
+    }
+    HwndSource CreateChild(IntPtr hwnd){
+        var source=new HwndSource(new HwndSourceParameters("AirPulse controls"){
+            ParentWindow=hwnd,WindowStyle=0x50000000,UsesPerPixelTransparency=true,
+            PositionX=0,PositionY=0,Width=(int)host.Width,Height=(int)host.Height});
+        source.CompositionTarget.BackgroundColor=Colors.Transparent;
+        return source;
+    }
+    // A lost layered bitmap can leave both HWNDs visible with correct bounds.
+    // A hit on the host through the solid header proves the child is missing.
+    // Ignore a different top-level window covering the app.
+    internal bool Missing(FrameworkElement header){
+        if(child.IsDisposed||child.RootVisual==null)return true;
+        if(!header.IsVisible||header.ActualWidth<8||header.ActualHeight<4)return false;
+        var parent=new WindowInteropHelper(host).Handle;
+        for(int i=1;i<=3;i++){
+            var p=header.PointToScreen(new Point(header.ActualWidth*i/4,header.ActualHeight/2));
+            if(WindowFromPoint(new System.Drawing.Point((int)p.X,(int)p.Y))!=parent)return false;
+        }
+        return true;
+    }
+    internal void Rebuild(FrameworkElement content){
+        var fresh=CreateChild(new WindowInteropHelper(host).Handle);
+        var old=child;
+        if(!old.IsDisposed)old.RootVisual=null;
+        child=fresh;
+        child.RootVisual=content;
+        old.Dispose();
+        Resize(null,null);
+    }
+    void Dpi(object sender,DpiChangedEventArgs e)=>host.Dispatcher.BeginInvoke(new Action(()=>Resize(null,null)));
+    void Resize(object? sender,SizeChangedEventArgs? e){
+        if(child.IsDisposed)return;
+        var dpi=VisualTreeHelper.GetDpi(host);
+        SetWindowPos(child.Handle,IntPtr.Zero,0,0,(int)Math.Round(host.Width*dpi.DpiScaleX),(int)Math.Round(host.Height*dpi.DpiScaleY),20);
+    }
+    internal void Clip(float width,float height,float radius)=>backdrop.Clip(width,height,radius);
+    internal void AddHook(HwndSourceHook hook)=>child.AddHook(hook);
+    internal System.Threading.Tasks.Task CommitAsync()=>backdrop.CommitAsync();
+    internal void Set(double blur,double acrylic)=>backdrop.Set(blur,acrylic);
+    public void Dispose(){
+        host.SizeChanged-=Resize;host.DpiChanged-=Dpi;
+        if(!child.IsDisposed)child.RootVisual=null;
+        child.Dispose();backdrop.Dispose();
+    }
+}
