@@ -16,6 +16,6 @@ Requires Windows 11 x64, .NET Framework 4.8+, and a compatible USB Bluetooth ada
 1. Pair your AirPods in Windows and run **AirPulse-Setup.exe**.
 2. Approve the administrator prompt if shown. Restart if requested.
 
-AirPulse uses the [AirPods Native](https://github.com/Gumko/airpods-native-win) AAP service for battery readings. Setup includes the service and [usbip-win2](https://github.com/vadimgrn/usbip-win2) without the Native widget. Driver changes can briefly disconnect Bluetooth devices. [Setup details](installer/README.md)
+AirPulse uses the [AirPods Native](https://github.com/Gumko/airpods-native-win) AAP service for battery readings. Setup includes the service and [usbip-win2](https://github.com/vadimgrn/usbip-win2). [Setup details](https://github.com/bzmind/AirPulse/blob/main/installer/README.md)
 
 I've only tested **AirPods Pro 3**. Other models are untested. The 3D earbuds and case depict AirPods Pro 3 only.
