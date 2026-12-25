@@ -9,8 +9,15 @@ Check your AirPods and case batteries from the Windows system tray. Hover for a 
   <img src="docs/settings.png" alt="Appearance settings for transparency, blur and borders" height="340">
 </p>
 
-**Requires** Windows 11 x64, .NET Framework 4.8 or later, and Bluetooth Low Energy. For more precise battery readings, optionally use the [AirPods Native](https://github.com/Gumko/airpods-native-win) AAP service.
+## My setup for precise battery readings
+
+I used the AirPods Native AAP service. AirPulse reads its events and shows exact percentages when available. Without the service, AirPulse uses Bluetooth LE in 10% steps.
+
+**Requirements** — Windows 11 x64, .NET Framework 4.8+, admin rights for setup, and a compatible USB Bluetooth adapter. Setup changes the adapter driver and may briefly disconnect Bluetooth devices.
+
+1. Pair your AirPods in **Settings → Bluetooth & devices**.
+2. Install [usbip-win2 0.9.8.1](https://github.com/vadimgrn/usbip-win2/releases/tag/v.0.9.8.1) using `USBip-0.9.8.1-x64.exe`.
+3. Run `AirPods-Setup.exe` from [AirPods Native 0.4.4](https://github.com/Gumko/airpods-native-win/releases/tag/v0.4.4). Rerun it if you installed it before usbip-win2. Restart if prompted.
+4. In `services.msc`, check that **AirPods Bluetooth** (`AirPodsHci`) is **Running** and **Automatic**. Connect your AirPods and open **AirPulse.exe**. You can close the AirPods Native widget.
 
 I've only tested **AirPods Pro 3**. Other models are untested. The 3D earbuds and case depict AirPods Pro 3 only.
-
-[Credits and third-party notices](THIRD-PARTY.txt)
