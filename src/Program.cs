@@ -5,7 +5,7 @@ using System.Windows;
 
 [assembly:System.Reflection.AssemblyTitle("AirPulse")]
 [assembly:System.Reflection.AssemblyProduct("AirPulse")]
-[assembly:System.Reflection.AssemblyVersion("1.21.0.0")]
+[assembly:System.Reflection.AssemblyVersion("1.22.0.0")]
 
 namespace AirPulse;
 static class Program
@@ -13,7 +13,6 @@ static class Program
     [STAThread] static int Main(string[] args)
     {
         try {
-            if(Array.IndexOf(args,"--check")>=0){Radio.Check();return 0;}
             using var signal=new EventWaitHandle(false,EventResetMode.AutoReset,"Local\\AirPulse.Request",out bool first);
             if(!first){signal.Set();return 0;}
             var app=new Application{ShutdownMode=ShutdownMode.OnExplicitShutdown};

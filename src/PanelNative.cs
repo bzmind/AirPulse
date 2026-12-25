@@ -14,27 +14,31 @@ internal sealed partial class Panel
         var pose=s.Pose;
         if(remembered.Model!=0&&ProductId!=0&&remembered.Model!=ProductId)remembered=default;
         if(Devices.Lookup(ProductId).Single)return s;
-        var last=track.Recent(now);
-        Cell Show(Cell value,Cell old,Cell ble,bool unavailable){
-            if(value.Level==null)value=(old.Level!=null?old:ble).LastKnown;
+        Cell Show(Cell value,Cell old,bool unavailable){
+            if(value.Level==null)value=old.LastKnown;
             return unavailable?value.LastKnown:value;
         }
         remembered=s with{Model=ProductId,Pose=pose,
-            Left=Show(s.Left,remembered.Left,last.Left,pose.HideLeft),
-            Right=Show(s.Right,remembered.Right,last.Right,pose.HideRight),
-            Case=Show(s.Case,remembered.Case,last.Case,pose.Open==false)};
+            Left=Show(s.Left,remembered.Left,pose.HideLeft),
+            Right=Show(s.Right,remembered.Right,pose.HideRight),
+            Case=Show(s.Case,remembered.Case,pose.Open==false)};
         return remembered;
     }
-    Sample Reading(DateTime now,bool recent=false){
-        var fallback=recent?track.Recent(now):failure==null&&track.Live(now)?track.CurrentAt(now):default;
+    partial void PreviewSample(DateTime now,ref Sample sample);
+    Sample Reading(DateTime now){
         var pose=aap.Position(track.Pose,now);
-        return aap.Merge(fallback with{Pose=pose},ProductId,pose);
+        var sample=aap.Read(ProductId,pose);
+        PreviewSample(now,ref sample);
+        return sample;
     }
     void OnNative(NativeMessage m){
         if(exiting)return;
         var now=DateTime.UtcNow;
         if(m.Kind=="status"){
-            if(aap.Status(m))Render();
+            if(aap.Status(m)){
+                if(!aap.Active)notification?.Dismiss();
+                Render();
+            }
             return;
         }
         if(m.Bytes() is not byte[] data)return;

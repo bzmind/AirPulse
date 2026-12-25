@@ -263,8 +263,10 @@ internal sealed class AapReadings
             default:return false;
         }
     }
-    internal Sample Merge(Sample fallback,ushort model,CasePose ble){
-        if(!Active)return fallback;
+    // Proximity observations supply geometry only. Every live percentage
+    // comes from a battery frame on the current AirPodsHci channel.
+    internal Sample Read(ushort model,CasePose ble){
+        if(!Active)return new Sample(model,default,default,default,Pose:ble);
         byte? l=null,r=null;
         if(primaryLeft.HasValue||first==second){
             l=primaryLeft==true?first:second;r=primaryLeft==true?second:first;
@@ -282,9 +284,9 @@ internal sealed class AapReadings
         var pose=new CasePose(open,inL,inR);
         Cell Pod(Cell c,bool inside)=>inside&&open==false?c.LastKnown:
             inside?c:c with{Charging=false};
-        var cbox=box??fallback.Case;
+        var cbox=box.GetValueOrDefault();
         if(open==false)cbox=cbox.LastKnown;
-        return new Sample(model,Pod(left??fallback.Left,inL),Pod(right??fallback.Right,inR),cbox,
-            unit??fallback.Unit,pose,LeftWorn:l==0,RightWorn:r==0);
+        return new Sample(model,Pod(left.GetValueOrDefault(),inL),Pod(right.GetValueOrDefault(),inR),cbox,
+            unit.GetValueOrDefault(),pose,LeftWorn:l==0,RightWorn:r==0);
     }
 }

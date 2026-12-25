@@ -1,7 +1,8 @@
 [Setup]
 AppId=AirPulseDesktop
 AppName=AirPulse
-AppVersion=1.21.0
+AppVersion=1.22.0
+DisableReadyPage=no
 DefaultDirName={localappdata}\Programs\AirPulse
 DisableDirPage=yes
 DisableProgramGroupPage=yes
@@ -19,9 +20,6 @@ RestartApplications=no
 CloseApplications=no
 AppSupportURL=https://github.com/bzmind/AirPulse
 
-[Tasks]
-Name: "battery"; Description: "Enable precise battery readings (AAP)"; GroupDescription: "Bluetooth"; Flags: checkedonce; Check: OfferService
-
 [Files]
 Source: "..\dist\AirPulse.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "Credits.md"; DestDir: "{app}"; Flags: ignoreversion
@@ -31,16 +29,15 @@ Source: "..\.build\setup\AirPulse-Bluetooth.exe"; Flags: dontcopy nocompression
 Name: "{autoprograms}\AirPulse"; Filename: "{app}\AirPulse.exe"
 
 [Run]
-Filename: "{app}\AirPulse.exe"; Description: "Launch AirPulse"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\AirPulse.exe"; Description: "Launch AirPulse"; Flags: nowait postinstall skipifsilent; Check: CanLaunch
 
 [Code]
 const Key = 'SYSTEM\CurrentControlSet\Services\AirPodsHci';
-var Detail: String;
-    Outcome: Integer;
+var PendingBoot: Boolean;
 
-function OfferService(): Boolean;
+function CanLaunch(): Boolean;
 begin
-  Result := not RegKeyExists(HKLM64, Key);
+  Result := not PendingBoot;
 end;
 
 function InitializeSetup(): Boolean;
@@ -50,50 +47,64 @@ begin
   if not Result then SuppressibleMsgBox('Install .NET Framework 4.8 or later first.', mbError, MB_OK, IDOK);
 end;
 
-procedure InitializeWizard();
+function UpdateReadyMemo(Space, NewLine, UserInfo, DirInfo, TypeInfo,
+  ComponentsInfo, GroupInfo, TasksInfo: String): String;
 begin
-  WizardForm.SelectTasksLabel.Caption := 'Pair your AirPods first. AAP installs a Bluetooth service and usbip-win2 with administrator approval. Changing the adapter driver can briefly disconnect all Bluetooth devices. Clear the box for BLE only.';
-  WizardForm.SelectTasksLabel.AutoSize := False;
-  WizardForm.SelectTasksLabel.Height := ScaleY(74);
-  WizardForm.TasksList.Top := WizardForm.SelectTasksLabel.Top + ScaleY(82);
-  WizardForm.TasksList.Height := WizardForm.SelectTasksPage.Height - WizardForm.TasksList.Top - ScaleY(8);
+  Result := 'AirPulse requires the AirPods Bluetooth service (AAP).' + NewLine + NewLine +
+    'Pair your AirPods first. Setup reuses a running service or installs AirPodsHci and usbip-win2 with administrator approval.' +
+    NewLine + NewLine + 'Driver changes can temporarily disconnect Bluetooth devices. Use a wired keyboard or mouse if needed.';
 end;
 
-procedure CurStepChanged(Step: TSetupStep);
+function CheckService(): String;
 var Code: Integer;
 begin
-  if Step <> ssPostInstall then exit;
-  if not OfferService() then begin
-    Detail := 'AirPulse will use your existing AirPodsHci service when running. No Bluetooth drivers were changed.';
-    Log(Detail); exit;
+  Result := 'AirPods Bluetooth is not running. Start AirPodsHci in Windows Services or repair the service, then retry.';
+  if not FileExists(ExpandConstant('{commonpf64}\USBip\usbip.exe')) or
+    not RegKeyExists(HKLM64,'SYSTEM\CurrentControlSet\Services\usbip2_ude') then begin
+    Result := 'The USBip driver or application is missing. Repair USBip and retry.';
+    exit;
   end;
-  if not WizardIsTaskSelected('battery') then begin
-    Detail := 'AirPulse will use Bluetooth LE. Rerun setup to add AAP.';
-    Log(Detail); exit;
+  if Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+    '-NoProfile -NonInteractive -Command "if ((Get-Service -Name AirPodsHci -ErrorAction Stop).Status -eq ''Running'') { exit 0 }; exit 1"',
+    ExpandConstant('{sys}'), SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0) then
+    Result := '';
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var Code: Integer;
+begin
+  Result := '';
+  if PendingBoot then exit;
+  if RegKeyExists(HKLM64, Key) then begin
+    Log('Checking existing AirPodsHci without changing drivers.');
+    Result := CheckService();
+    exit;
   end;
   ExtractTemporaryFile('AirPulse-Bluetooth.exe');
   if not ShellExec('runas', ExpandConstant('{tmp}\AirPulse-Bluetooth.exe'),
       '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART', ExpandConstant('{tmp}'), SW_SHOW, ewWaitUntilTerminated, Code) then Code := 10;
-  Outcome := Code;
   case Code of
-    0: Detail := 'AirPodsHci started. Connect your AirPods to receive AAP readings.';
-    12: Detail := 'Restart Windows to finish USBip setup and start AirPodsHci. AirPulse uses BLE until then.';
-    20: Detail := 'No compatible USB Bluetooth adapter was detected. AirPulse will use BLE. Enable Bluetooth and rerun setup to retry.';
-    21: Detail := 'USBip needs repair. AirPulse will use BLE until both its driver and command-line tool are installed.';
+    0: Result := CheckService();
+    12: PendingBoot := True;
+    20: Result := 'No compatible USB Bluetooth adapter detected. Enable Bluetooth or connect a supported adapter and retry.';
+    21: Result := 'USBip needs repair. Both the driver and command-line tool are required.';
   else
-    Detail := 'AirPulse is installed, but AAP setup did not complete. Check AirPods Bluetooth in Services. AirPulse can still use BLE.';
+    Result := 'AAP setup did not complete. Approve the administrator prompt and check AirPods Bluetooth in Services before retrying.';
   end;
-  Log(Detail);
+  Log('Bluetooth setup returned ' + IntToStr(Code) + ' ' + Result);
 end;
 
 procedure CurPageChanged(Page: Integer);
 begin
-  if Page = wpFinished then WizardForm.FinishedLabel.Caption := Detail;
+  if Page = wpFinished then begin
+    if PendingBoot then WizardForm.FinishedLabel.Caption := 'Restart Windows to start AirPodsHci, then open AirPulse from Start.'
+    else WizardForm.FinishedLabel.Caption := 'AirPulse is ready. Connect your AirPods to receive AAP battery readings.';
+  end;
 end;
 
 function GetCustomSetupExitCode(): Integer;
 begin
-  Result := Outcome;
+  if PendingBoot then Result := 3010 else Result := 0;
 end;
 
 procedure CurUninstallStepChanged(Step: TUninstallStep);

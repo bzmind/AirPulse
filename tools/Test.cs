@@ -120,16 +120,22 @@ internal sealed partial class Panel
             Settings(true);Tab(0);Draw(id+"-editor",zoom,dpi);
         }
     }
+    // Only the screenshot harness can supply synthetic UI readings.
+    partial void PreviewSample(DateTime now,ref Sample sample){
+        if(preview&&!aap.Active&&track.Live(now))sample=track.CurrentAt(now) with{Pose=sample.Pose};
+    }
     static void NativeTests(Action<bool,string> check){
         var a=new AapReadings();
         var now=DateTime.UtcNow;
-        var coarse=new Sample(0x2027,new Cell(90,false),new Cell(100,false),new Cell(20,false));
-        Sample Read()=>a.Merge(coarse,coarse.Model,default);
+        Sample Read()=>a.Read(0x2027,default);
         bool Frame(string hex)=>a.Apply(new NativeMessage{Hex=hex}.Bytes()!,now);
         const string battery="04000400040003020164020104016301010801110201";
-        check(!Frame(battery)&&Read()==coarse,"Offline fallback");
+        check(!Frame(battery)&&!Read().HasBattery,"Offline has no live percentages");
         var status=new NativeMessage{Kind="status",Connected=true,Handle=42};
         a.Status(status);
+        check(!Read().HasBattery,"AAP status alone never supplies levels");
+        Frame("040004000400010401430201");
+        check(Read().Left.Level==67&&Read().Right.Level==null&&Read().Case.Level==null,"Missing AAP slots stay empty");
         check(Frame(battery)&&Read().Left==new Cell(99,true)&&Read().Right.Level==100&&Read().Case.Level==17,"Native exact levels beat advertisements");
         check(!Frame(battery.Substring(0,30))&&Read().Case.Level==17,"Reject partial native report atomically");
         check(Frame("0400040006000002")&&Read().Pose.LeftInside&&Read().RightWorn,"Right primary, left docked");
@@ -239,7 +245,7 @@ internal sealed partial class Panel
         check(Read().Pose==new CasePose(true,true,true),"Fully charged buds in reporting case remain seated");
         a.Reset();
         a.Status(new NativeMessage{Connected=true,Handle=43});
-        check(Read()==coarse,"New ACL resets state");
+        check(!Read().HasBattery,"New ACL resets state");
         a.Status(new NativeMessage{Connected=true,Safe=true});
         check(!a.Active,"Safe mode fallback");
         string name="AirPulse-Test-"+Guid.NewGuid().ToString("N");
@@ -259,7 +265,7 @@ internal sealed partial class Panel
         w.WriteLine("{\"type\":\"aap_frame\",\"hex\":\""+battery+"\"}");
         check(done.Wait(3000)&&Read().Left.Level==99&&Read().RightWorn,"Early AAP and fragmented service messages over named pipe");
         w.Dispose();server.Disconnect();
-        check(ended.Wait(3000)&&Read()==coarse,"Pipe disconnect restores BLE");
+        check(ended.Wait(3000)&&!Read().HasBattery,"Pipe disconnect clears live readings");
     }
     internal void RunTests(){
         if(File.Exists(Config)){
@@ -1308,7 +1314,7 @@ static class Test
                 feed.Start(m=>{
                     if(m.Kind=="status"){a.Status(m);Console.WriteLine("AAP active="+a.Active);}
                     if(m.Kind=="aap_frame"&&m.Bytes() is byte[] data&&a.Apply(data,DateTime.UtcNow)){
-                        var s=a.Merge(default,0,default);
+                        var s=a.Read(0,default);
                         Console.WriteLine($"Event {data[4]} L {s.Left.Label} R {s.Right.Label} Case {s.Case.Label} seated {s.Pose.LeftInside}/{s.Pose.RightInside}");
                         if(s.HasBattery)ready.Set();
                     }

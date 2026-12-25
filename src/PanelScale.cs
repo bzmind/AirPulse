@@ -145,7 +145,7 @@ internal sealed partial class Panel
         }
         if(i==3){
             hover??=new HoverCard(model,options);
-            hover.Present(icon,ForPopup(),Reading(DateTime.UtcNow,true),true);
+            hover.Present(icon,ForPopup(),Reading(DateTime.UtcNow),true);
         }
         previewTimer.Start();
     }
@@ -155,6 +155,6 @@ internal sealed partial class Panel
         if(menu?.Displayed==true)return;
         EndPreview();
         hover??=new HoverCard(model,options);
-        hover.Present(rect.Value,ForPopup(),Reading(DateTime.UtcNow,true),false);
+        hover.Present(rect.Value,ForPopup(),Reading(DateTime.UtcNow),false);
     }
 }

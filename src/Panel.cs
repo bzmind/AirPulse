@@ -168,7 +168,6 @@ internal sealed partial class Panel : Window
             bool changed=failure!=null||old!=track.CurrentAt(now)||pose!=track.Pose;
             failure=null;
             if(edge||changed)Render();
-            CheckAlert(aap.Merge(s with{Pose=track.Pose},ProductId,track.Pose),now);
         }));
         connection.Inventory+=devices=>Dispatcher.BeginInvoke(new Action(()=>{
             if(exiting)return;
@@ -432,11 +431,6 @@ internal sealed partial class Panel : Window
         int mode=options[3];
         var levels=s.VisibleLevels;
         int? level=levels.Unit.Level??(mode switch{1=>levels.Left.Level,2=>levels.Right.Level,3=>levels.Case.Level,_=>levels.Minimum});
-        bool prior=level==null;
-        if(prior){
-            var priorLevels=Reading(now,true).VisibleLevels;
-            level=single?priorLevels.Unit.Level:mode switch{1=>priorLevels.Left.Level,2=>priorLevels.Right.Level,3=>null,_=>priorLevels.Minimum};
-        }
         tray?.Update(level,options[Preferences.TrayFont],options[Preferences.TraySize]);
     }
 }

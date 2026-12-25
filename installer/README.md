@@ -1,14 +1,14 @@
 # AirPulse installer
 
-**AirPulse-Setup.exe** installs AirPulse for the current Windows user and adds a Start menu shortcut. The portable EXE alone does not install drivers. Both builds read AAP events automatically when available and fall back to Bluetooth LE readings in 10% steps.
+**AirPulse-Setup.exe** installs AirPulse for the current Windows user and adds a Start menu shortcut. AAP is required for battery readings. Proximity events help animate the case and earbuds. If the service disconnects, live readings stop. The main window labels previous AAP values as cached.
 
 ## Precise readings
 
 Pair your earbuds first. Use a wired input device if you rely on a Bluetooth keyboard or mouse. Create a restore point before installing USBip. Setup may temporarily interrupt Bluetooth while the service switches the USB adapter to WinUSB.
 
-- With no existing service, the AAP option launches an elevated installer for **AirPulse Bluetooth**. It checks adapter compatibility before installing [usbip-win2 0.9.8.1 x64](https://github.com/vadimgrn/usbip-win2/releases/tag/v.0.9.8.1) and registering the standalone [AirPods Native 0.4.4](https://github.com/Gumko/airpods-native-win/releases/tag/v0.4.4) service. The Native GUI is excluded. If USBip requests a restart, the service is configured to start on the next boot. Setup never restarts Windows automatically.
+- With no existing service, setup launches an elevated installer for **AirPulse Bluetooth**. It checks adapter compatibility before installing [usbip-win2 0.9.8.1 x64](https://github.com/vadimgrn/usbip-win2/releases/tag/v.0.9.8.1) and registering the standalone [AirPods Native 0.4.4](https://github.com/Gumko/airpods-native-win/releases/tag/v0.4.4) service. The Native GUI is excluded. If USBip requests a restart, the service is configured to start on the next boot. Setup never restarts Windows automatically.
 - If **AirPodsHci** already exists, setup leaves it and its drivers alone. In `services.msc`, check that **AirPods Bluetooth** is running and set to Automatic. A running service alone does not guarantee a live AAP connection. If the existing service belongs to AirPods Native, removing that app may remove the service too. Rerun AirPulse Setup afterward.
-- If the adapter is unsupported, use BLE. A missing case reading generally requires opening the lid with a bud inside.
+- Setup stops if the Bluetooth components cannot be installed or verified. If an existing service is stopped, start it before retrying. A missing case reading generally requires opening the lid with a bud inside.
 
 ## Removal
 
