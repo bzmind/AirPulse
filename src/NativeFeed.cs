@@ -10,8 +10,8 @@ using System.Threading.Tasks;
 
 namespace AirPulse;
 
-// Read-only client of AirPods Native's v1 service. The service owns the
-// Bluetooth channel and subscription. No radio commands or settings writes.
+// The service owns the radio. Only request notifications, never claim the
+// connection, change device settings or cycle the Bluetooth adapter.
 [DataContract]
 internal sealed class NativeMessage
 {
@@ -20,6 +20,7 @@ internal sealed class NativeMessage
     [DataMember(Name="aap_connected")] public bool Connected{get;set;}
     [DataMember(Name="safe_mode")] public bool Safe{get;set;}
     [DataMember(Name="acl_handle")] public int? Handle{get;set;}
+    [DataMember(Name="last_disconnect_reason")] public int? Reason{get;set;}
     [DataMember(Name="rssi")] public int? Signal{get;set;}
     internal byte[]? Bytes(){
         if(Hex==null||Hex.Length>4096)return null;
@@ -36,17 +37,22 @@ internal sealed class NativeFeed : IDisposable
 {
     readonly CancellationTokenSource stop=new();
     readonly string name;
+    static readonly byte[] Subscribe=Encoding.ASCII.GetBytes("{\"type\":\"send_aap\",\"hex\":\"040004000F00FFFFFFFF\"}\n");
     internal NativeFeed(string name="airpods-aap-v1"){this.name=name;}
     internal void Start(Action<NativeMessage> receive)=>Task.Run(()=>Listen(receive));
     async Task Listen(Action<NativeMessage> receive){
         var json=new DataContractJsonSerializer(typeof(NativeMessage));
         var token=stop.Token;
+        int failures=0;
         while(!token.IsCancellationRequested){
             bool online=false,safe=false;
             try{
                 using var pipe=new NamedPipeClientStream(".",name,PipeDirection.InOut,
                     PipeOptions.Asynchronous,TokenImpersonationLevel.Anonymous);
-                pipe.Connect(200);
+                pipe.Connect(250);
+                failures=0;
+                bool initial=true,requested=false,hasLevels=false;
+                int? handle=null;
                 using var cancel=token.Register(pipe.Dispose);
                 // The first battery/role frame can precede the connected status.
                 var early=new System.Collections.Generic.Queue<NativeMessage>();
@@ -63,24 +69,57 @@ internal sealed class NativeFeed : IDisposable
                         line.Position=0;
                         var msg=(NativeMessage)json.ReadObject(line)!;
                         line.SetLength(0);line.Position=0;
+                        bool ask=false;
                         if(msg.Kind=="status"){
+                            bool changed=handle!=msg.Handle;
+                            if(changed||!msg.Connected||msg.Safe)requested=hasLevels=false;
+                            if(msg.Safe||changed&&handle.HasValue)early.Clear();
+                            handle=msg.Handle;
                             safe=msg.Safe;online=msg.Connected&&!safe;
                             receive(msg);
-                            if(online&&(DateTime.UtcNow-began).TotalSeconds<2)
-                                foreach(var queued in early)receive(queued);
-                            early.Clear();
-                        }else if(msg.Kind=="aap_frame"&&!online){
+                            if(online){
+                                if((DateTime.UtcNow-began).TotalSeconds<2)
+                                    foreach(var queued in early){
+                                        receive(queued);
+                                        ask|=Observe(queued,ref hasLevels);
+                                    }
+                                early.Clear();
+                                // AirPods Native replays settings only on pipe attach.
+                                ask|=initial;
+                            }
+                            initial=false;
+                        }else if(msg.Kind=="aap_frame"&&!online&&!safe){
                             if((DateTime.UtcNow-began).TotalSeconds>=2){early.Clear();began=DateTime.UtcNow;}
                             if(early.Count==16)early.Dequeue();
                             early.Enqueue(msg);
-                        }else if(!safe&&msg.Kind=="ble_proximity"||online&&msg.Kind=="aap_frame")receive(msg);
+                        }else if(!safe&&msg.Kind=="ble_proximity"||online&&msg.Kind=="aap_frame"){
+                            receive(msg);
+                            if(msg.Kind=="aap_frame")ask=Observe(msg,ref hasLevels);
+                        }
+                        if(online&&ask&&!requested&&!hasLevels){
+                            requested=true;
+                            await pipe.WriteAsync(Subscribe,0,Subscribe.Length,token).ConfigureAwait(false);
+                        }
                     }
                 }
             }catch(Exception e)when(e is IOException or TimeoutException or UnauthorizedAccessException or
                 ObjectDisposedException or OperationCanceledException or SerializationException or System.Xml.XmlException){}
             finally{if(online&&!token.IsCancellationRequested)receive(new NativeMessage{Kind="status"});}
-            if(!token.IsCancellationRequested)await Task.Delay(1300,token).ConfigureAwait(false);
+            if(!token.IsCancellationRequested){
+                if(++failures==3)receive(new NativeMessage{Kind="offline"});
+                await Task.Delay(failures<4?50:250,token).ConfigureAwait(false);
+            }
         }
+    }
+    // On a fresh channel the service subscribes itself. If wear arrives before
+    // any live earbud level, request one refresh per session, never per packet.
+    static bool Observe(NativeMessage m,ref bool levels){
+        if(levels||m.Bytes() is not byte[] b||b.Length<8||b[0]!=4||b[1]!=0||b[2]!=4||b[3]!=0||b[5]!=0)return false;
+        if(b[4]==6)return b[6]<2||b[7]<2;
+        if(b[4]==4&&b.Length>=7+5*b[6])
+            for(int i=7;i<7+5*b[6];i+=5)
+                if(b[i] is 1 or 2 or 4 && b[i+2]<=100&&b[i+3]!=4)levels=true;
+        return false;
     }
     public void Dispose()=>stop.Cancel();
 }

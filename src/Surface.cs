@@ -48,6 +48,28 @@ internal sealed class Surface : IDisposable
         }
         return true;
     }
+    // Hit testing alone cannot distinguish a valid child from an opaque black
+    // bitmap. Sample only the interior of the fixed white-on-black app mark.
+    // Skip covered, moving, tiny and off-screen marks. Never retain the pixels.
+    internal bool BlackMark(FrameworkElement mark){
+        if(child.IsDisposed||!mark.IsVisible||mark.ActualWidth<1)return false;
+        var a=mark.PointToScreen(new Point(0,0));
+        var b=mark.PointToScreen(new Point(mark.ActualWidth,mark.ActualHeight));
+        if(b.X-a.X<12||b.Y-a.Y<12)return false;
+        int x=(int)Math.Round((a.X+b.X)*.5)-5,y=(int)Math.Round((a.Y+b.Y)*.5)-2;
+        foreach(int dx in new[]{0,5,9})
+            if(WindowFromPoint(new System.Drawing.Point(x+dx,y+2))!=child.Handle)return false;
+        try{
+            using var patch=new System.Drawing.Bitmap(10,5);
+            using(var g=System.Drawing.Graphics.FromImage(patch))
+                g.CopyFromScreen(x,y,0,0,patch.Size,System.Drawing.CopyPixelOperation.SourceCopy);
+            for(int j=0;j<5;j++)for(int i=0;i<10;i++){
+                var p=patch.GetPixel(i,j);
+                if(p.R>35||p.G>35||p.B>35)return false;
+            }
+            return true;
+        }catch(System.ComponentModel.Win32Exception){return false;}
+    }
     internal void Rebuild(FrameworkElement content){
         var fresh=CreateChild(new WindowInteropHelper(host).Handle);
         var old=child;

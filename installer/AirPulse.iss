@@ -1,7 +1,7 @@
 [Setup]
 AppId=AirPulseDesktop
 AppName=AirPulse
-AppVersion=1.22.0
+AppVersion=1.23.0
 DisableReadyPage=no
 DefaultDirName={localappdata}\Programs\AirPulse
 DisableDirPage=yes

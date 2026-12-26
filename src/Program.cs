@@ -5,7 +5,7 @@ using System.Windows;
 
 [assembly:System.Reflection.AssemblyTitle("AirPulse")]
 [assembly:System.Reflection.AssemblyProduct("AirPulse")]
-[assembly:System.Reflection.AssemblyVersion("1.22.0.0")]
+[assembly:System.Reflection.AssemblyVersion("1.23.0.0")]
 
 namespace AirPulse;
 static class Program

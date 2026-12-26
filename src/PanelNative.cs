@@ -1,4 +1,7 @@
 using System;
+using System.Diagnostics;
+using System.IO;
+using System.Windows;
 namespace AirPulse;
 
 internal sealed partial class Panel
@@ -31,10 +34,47 @@ internal sealed partial class Panel
         PreviewSample(now,ref sample);
         return sample;
     }
+    async void RecoverBattery(){
+        var button=Btn("RecoverBattery");
+        if(!button.IsEnabled||aap.Active)return;
+        button.IsEnabled=false;
+        try{
+            using var svc=new System.ServiceProcess.ServiceController("AirPodsHci");
+            if(svc.Status!=System.ServiceProcess.ServiceControllerStatus.Stopped){
+                MessageBox.Show("The battery service is already running or starting. Check AirPods Bluetooth in Windows Services if readings do not return.","AirPulse");
+                return;
+            }
+            if(MessageBox.Show("Starting the battery service may briefly disconnect Bluetooth devices. Continue?","AirPulse",
+                MessageBoxButton.YesNo,MessageBoxImage.Question,MessageBoxResult.No)!=MessageBoxResult.Yes)return;
+            using var process=Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory,"sc.exe"),"start AirPodsHci"){
+                UseShellExecute=true,Verb="runas",WindowStyle=ProcessWindowStyle.Hidden});
+            await System.Threading.Tasks.Task.Run(()=>{
+                process.WaitForExit();
+                svc.WaitForStatus(System.ServiceProcess.ServiceControllerStatus.Running,TimeSpan.FromSeconds(35));
+            });
+        }catch(System.ComponentModel.Win32Exception e)when(e.NativeErrorCode==1223){}
+        catch(Exception){if(!exiting)MessageBox.Show("Could not start the battery service. Check AirPods Bluetooth in Windows Services.","AirPulse");}
+        finally{button.IsEnabled=true;}
+    }
+    int? lastReason;
     void OnNative(NativeMessage m){
         if(exiting)return;
         var now=DateTime.UtcNow;
+        if(m.Kind=="offline"){
+            Btn("AudioStatus").Visibility=Visibility.Collapsed;
+            Btn("RecoverBattery").Visibility=Visibility.Visible;
+            return;
+        }
         if(m.Kind=="status"){
+            Btn("RecoverBattery").Visibility=Visibility.Collapsed;
+            if(m.Reason!=lastReason){
+                lastReason=m.Reason;
+                // Only retain the last reported controller code, never addresses or packets.
+                if(m.Reason is int reason && !preview)System.Threading.Tasks.Task.Run(()=>{
+                    try{File.WriteAllText(Path.ChangeExtension(file,"disconnect.log"),$"{now:O} observed HCI reason 0x{reason:X2}");}
+                    catch(IOException){}catch(UnauthorizedAccessException){}
+                });
+            }
             if(aap.Status(m)){
                 if(!aap.Active)notification?.Dismiss();
                 Render();

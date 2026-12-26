@@ -60,6 +60,9 @@ internal sealed class FirstFrame
     bool closed,parked;
     Action? ready;
     internal bool Waiting=>ready!=null;
+    long started;
+    internal bool Stalled=>(Waiting||Entering||Leaving)&&
+        System.Diagnostics.Stopwatch.GetTimestamp()-started>2*System.Diagnostics.Stopwatch.Frequency;
     internal bool Parked=>parked;
     internal bool HasRenderFence=>completeRender!=null;
     internal int Presentations {get;private set;}
@@ -118,6 +121,7 @@ internal sealed class FirstFrame
         }
     }
     void Transition(bool show,bool motion,Action? done){
+        started=System.Diagnostics.Stopwatch.GetTimestamp();
         int current=++revision;
         Entering=show;
         int ms=!motion?0:show?185:112;
@@ -154,8 +158,18 @@ internal sealed class FirstFrame
         if(closed)return;
         parked=false;
         Prepare(place,fade?.015:1);
+        started=System.Diagnostics.Stopwatch.GetTimestamp();
         ready=reveal;
         CompositionTarget.Rendering+=Rendered;
+    }
+    internal void RevealPlain(Action place){
+        ++revision;Cancel();parked=Leaving=Entering=false;
+        slide.BeginAnimation(TranslateTransform.YProperty,null);slide.Y=0;
+        root.BeginAnimation(UIElement.OpacityProperty,null);root.Opacity=1;
+        EnableWindow(hwnd,true);
+        if(!host.IsVisible)host.Show();
+        place();host.UpdateLayout();root.UpdateLayout();root.InvalidateVisual();
+        if(!Cloak(0)&&Cloaked){host.Hide();host.Show();Cloak(0);}
     }
     void Rendered(object? sender,EventArgs args){
         CompositionTarget.Rendering-=Rendered;

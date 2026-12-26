@@ -258,12 +258,30 @@ internal sealed partial class Panel
             else if(m.Bytes() is byte[] data&&a.Apply(data,now)&&data[4]==4)done.Set();
         });
         if(!server.WaitForConnectionAsync().Wait(4000))throw new Exception("IPC connection");
+        var commands=new StreamReader(server);
+        var firstRequest=commands.ReadLineAsync();
         var w=new StreamWriter(server,new System.Text.UTF8Encoding(false),1024,true){AutoFlush=true};
         w.WriteLine("{\"type\":\"aap_frame\",\"hex\":\"0400040006000002\"}");
         w.Write("{\"type\":\"status\",\"aap_connected\":true,");
         w.WriteLine("\"safe_mode\":false,\"acl_handle\":42}");
         w.WriteLine("{\"type\":\"aap_frame\",\"hex\":\""+battery+"\"}");
         check(done.Wait(3000)&&Read().Left.Level==99&&Read().RightWorn,"Early AAP and fragmented service messages over named pipe");
+
+        const string subscribe="{\"type\":\"send_aap\",\"hex\":\"040004000F00FFFFFFFF\"}";
+
+        check(firstRequest.Wait(1500)&&firstRequest.Result==subscribe,"Request current readings when joining an active session");
+        var retry=commands.ReadLineAsync();
+        w.WriteLine("{\"type\":\"status\",\"aap_connected\":true,\"acl_handle\":42}");
+        w.WriteLine("{\"type\":\"aap_frame\",\"hex\":\"0400040006000002\"}");
+        w.WriteLine("{\"type\":\"status\",\"aap_connected\":false,\"safe_mode\":true}");
+        w.WriteLine("{\"type\":\"aap_frame\",\"hex\":\"0400040006000002\"}");
+        check(ended.Wait(1500)&&!retry.Wait(150),"No repeated request or safe-mode write");
+        ended.Reset();
+        w.WriteLine("{\"type\":\"status\",\"aap_connected\":false,\"acl_handle\":43}");
+        w.WriteLine("{\"type\":\"aap_frame\",\"hex\":\"0400040006000002\"}");
+        w.WriteLine("{\"type\":\"status\",\"aap_connected\":false,\"acl_handle\":43}");
+        w.WriteLine("{\"type\":\"status\",\"aap_connected\":true,\"acl_handle\":43}");
+        check(retry.Wait(1500)&&retry.Result==subscribe,"First wear survives pending status and requests missing battery");
         w.Dispose();server.Disconnect();
         check(ended.Wait(3000)&&!Read().HasBattery,"Pipe disconnect clears live readings");
     }
@@ -280,6 +298,10 @@ internal sealed partial class Panel
         Sample Decode()=>Sample.Decode(data)??throw new Exception("Rejected valid data");
         void Assert(bool ok,string name){if(!ok)throw new Exception(name);Console.WriteLine("OK "+name);}
         NativeTests(Assert);
+        Assert(AudioLink.Matches("Headphones (4- AirPods Pro)","AirPods Pro")&&
+            AudioLink.Matches("Headphones (AirPods Pro Stereo)","AirPods Pro")&&
+            !AudioLink.Matches("Headphones (AirPods Pro 2)","AirPods Pro")&&
+            !AudioLink.Matches("Speakers (Realtek Audio)","AirPods Pro"),"Windows playback name matching");
         var expected=new ushort[]{0x2002,0x200F,0x2013,0x2019,0x201B,0x2036,0x2030,0x200E,0x2014,0x2024,0x2027,0x200A,0x201F,0x202D};
         Assert(Devices.Supported.Count==expected.Length,"14 catalog entries");
         foreach(ushort id in expected){
@@ -802,6 +824,34 @@ internal sealed partial class Panel
             throw new Exception("Resume recovery failed");
         Topmost=false;
         Console.WriteLine("OK recovered missing child over glass and renewed parked target on resume");
+        var oldSurface=surface;
+        ResumeDisplay();await Ready();
+        if(surface==null||surface==oldSurface||surface.Missing(header))throw new Exception("Visible resume failed "+GlassError);
+        Conceal();ResumeDisplay();
+        if(Showing||!this.first.Cloaked)throw new Exception("Sleep during dismiss reopened the window");
+        Toggle(false);ResumeDisplay();await Ready();
+        if(surface==null||surface.Missing(header))throw new Exception("Resume during tray activation failed");
+        Console.WriteLine("OK fresh compositor on resume while visible, closing and reopening");
+        Topmost=true;Activate();
+        await Task.Delay(150);
+        var mark=Get<Border>("BrandMark");
+        if(surface.BlackMark(mark))throw new Exception("Healthy mark reported black");
+        var black=new Border{Background=Brushes.Black};
+        view.Children.Add(black);
+        await Task.Delay(180);
+        if(!surface.BlackMark(mark)||surface.Missing(header))throw new Exception("Opaque black child was not detected");
+        var broken=surface;
+        verifyFrames=2;CheckSurface();
+        view.Children.Remove(black);
+        await Ready();await Task.Delay(140);
+        if(surface==null||surface==broken||surface.BlackMark(mark))throw new Exception("Black frame not restored");
+        var priorSurface=surface;
+        Conceal();await Task.Delay(240);
+        parkedAt=Now-61L*Stopwatch.Frequency;
+        Toggle(false);await Ready();await Task.Delay(130);
+        if(surface==null||surface==priorSurface||surface.BlackMark(mark))throw new Exception("Idle reveal failed");
+        Console.WriteLine("OK black frame with intact hit testing and long-idle reopen");
+        Topmost=false;
         void Click(string name)=>Btn(name).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
         Click("Gear");view.UpdateLayout();
         Click("Tab4");
@@ -1307,6 +1357,10 @@ static class Test
     }
     [STAThread] static int Main(string[] args){
         try{
+            if(args.Length==2&&args[0]=="--playback"){
+                Console.WriteLine("Active playback: "+AudioLink.PlaybackReady(args[1]));
+                return 0;
+            }
             if(args.Length>0&&args[0]=="--aap"){
                 using var feed=new NativeFeed();
                 var a=new AapReadings();

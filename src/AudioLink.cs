@@ -45,6 +45,30 @@ internal static class AudioLink
         try{return v.Type==31?Marshal.PtrToStringUni(v.Ptr)??"":"";}
         finally{PropVariantClear(ref v);}
     }
+    internal static bool Matches(string name,string friendly){
+        if(string.IsNullOrWhiteSpace(friendly))return false;
+        if(name.Equals(friendly,StringComparison.OrdinalIgnoreCase))return true;
+        int start=name.IndexOf('(');
+        if(start<0||!name.EndsWith(")",StringComparison.Ordinal))return false;
+        var label=name.Substring(start+1,name.Length-start-2);
+        int dash=label.IndexOf("- ",StringComparison.Ordinal);
+        if(dash>0&&uint.TryParse(label.Substring(0,dash),out _))label=label.Substring(dash+2);
+        return label.Equals(friendly,StringComparison.OrdinalIgnoreCase)||
+            label.Equals(friendly+" Stereo",StringComparison.OrdinalIgnoreCase);
+    }
+    // Enumerate only active render endpoints. Never activate a topology or write
+    // a Bluetooth control property during a health check.
+    internal static bool? PlaybackReady(string friendly){
+        try{
+            var devices=(IDevices)new Enumerator();
+            devices.List(0,1,out var list);list.Count(out uint count);
+            for(uint i=0;i<count;i++){
+                list.At(i,out var endpoint);
+                if(Matches(Name(endpoint),friendly))return true;
+            }
+            return false;
+        }catch(COMException){return null;}
+    }
     // A null operation only probes support, without making a connection change.
     internal static bool Request(bool? connect,string? friendly=null){
         try{

@@ -10,6 +10,7 @@ $refs = 'mscorlib','System.Runtime','System','System.Core','System.Xml','System.
 $refs += 'Foundation','Storage','Devices','System','UI','Graphics' | ForEach-Object {"/r:$env:windir\System32\WinMetadata\Windows.$_.winmd"}
 $refs+="/r:$fw\System.Numerics.Vectors.dll"
 $refs+="/r:$fw\System.Numerics.dll"
+$refs+="/r:$fw\System.ServiceProcess.dll"
 $assets=@(Get-ChildItem src\Assets -File | ForEach-Object {"/resource:$($_.FullName),$($_.Name)"})
 if(Test-Path src\Assets\App.ico){$assets+='/win32icon:src\Assets\App.ico'}
 $files=Get-ChildItem src\*.cs | ForEach-Object FullName

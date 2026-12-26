@@ -66,6 +66,8 @@ internal sealed partial class Panel : Window
     Surface? surface;
     bool refreshSurface;
     int repairStage;
+    int verifyFrames;
+    long parkedAt;
     bool connected;
     long recover;
     readonly ScanHealth health=new();
@@ -103,7 +105,10 @@ internal sealed partial class Panel : Window
         Typefaces.Configure((ToolTip)view.Resources["CaseHint"]);
         Content=view;
         first=new FirstFrame(this,view,()=>surface);
-        first.Revealed+=()=>Dispatcher.BeginInvoke(DispatcherPriority.ContextIdle,new Action(CheckSurface));
+        first.Revealed+=()=>{
+            verifyFrames=2;
+            Dispatcher.BeginInvoke(DispatcherPriority.ContextIdle,new Action(CheckSurface));
+        };
         studio=new Studio(Get<Grid>("Studio"));
         labels[2].Info.ToolTip=view.Resources["CaseHint"];
         scene=Get<Grid>("Scene");
@@ -146,6 +151,7 @@ internal sealed partial class Panel : Window
         Closing+=(_,e)=>{if(!exiting){e.Cancel=true;Conceal();}};
         timer.Tick+=(_,_)=>{
             CheckSurface();
+            CheckPlayback();
             long tick=Now;
             bool stalled=health.Check(tick,radio.Count,(connected||Showing)&&radio.Status=="Started"&&!radio.Starting);
             if(!radio.Starting&&tick>=recover&&(stalled||radio.Status=="Aborted"||radio.Status=="Stopped")){
@@ -215,6 +221,8 @@ internal sealed partial class Panel : Window
     void ConnectionChanged(bool on){
         if(exiting||connected==on)return;
         connected=on;lost=!on;
+        nextPlaybackCheck=After(4);missingPlayback=0;
+        Btn("AudioStatus").Visibility=Visibility.Collapsed;
         if(on){
             if(listening){
                 if(radio.Status!="Started"&&!radio.Starting)Scan();
@@ -226,6 +234,27 @@ internal sealed partial class Panel : Window
             track.EndSession();popup?.Dismiss();
         }
         Render();
+    }
+    long nextPlaybackCheck;
+    int missingPlayback;
+    bool checkingPlayback;
+    async void CheckPlayback(){
+        var button=Btn("AudioStatus");
+        if(!connected||string.IsNullOrWhiteSpace(lastName)||Btn("RecoverBattery").Visibility==Visibility.Visible){
+            missingPlayback=0;button.Visibility=Visibility.Collapsed;return;
+        }
+        if(checkingPlayback||Now<nextPlaybackCheck)return;
+        var current=paired;
+        var target=lastName!;
+        checkingPlayback=true;
+        try{
+            var active=await System.Threading.Tasks.Task.Run(()=>AudioLink.PlaybackReady(target));
+            if(exiting||!connected||current!=paired||target!=lastName)return;
+            missingPlayback=active==false?Math.Min(2,missingPlayback+1):0;
+            nextPlaybackCheck=After(missingPlayback>0?3:8);
+            button.Visibility=missingPlayback==2&&Btn("RecoverBattery").Visibility!=Visibility.Visible?
+                Visibility.Visible:Visibility.Collapsed;
+        }finally{checkingPlayback=false;}
     }
     async void Link(bool desired){
         if(linking||connected==desired||exiting)return;
@@ -260,9 +289,14 @@ internal sealed partial class Panel : Window
         trayReady=true;
         SyncTray();
         SystemEvents.PowerModeChanged+=Power;
-        Listen();
+        Btn("RecoverBattery").Click+=(_,_)=>RecoverBattery();
+        Btn("AudioStatus").Click+=(_,_)=>{
+            try{Process.Start(new ProcessStartInfo("ms-settings:sound"){UseShellExecute=true});}
+            catch(System.ComponentModel.Win32Exception e){Error(e);}
+        };
         native.Start(msg=>Dispatcher.BeginInvoke(new Action(()=>OnNative(msg))));
-        if(!initiallyHidden)Present();else {SetAnchor();first.Warm(Place);}
+        Listen();
+        if(!initiallyHidden)Present();else {SetAnchor();first.Warm(Place);parkedAt=Now;}
         (hover??=new HoverCard(model,options)).Prewarm();
         ContextFlyout.Prewarm();
     }
@@ -271,9 +305,37 @@ internal sealed partial class Panel : Window
     }
     void Power(object sender,PowerModeChangedEventArgs args){
         if(args.Mode==PowerModes.Resume)Dispatcher.BeginInvoke(new Action(()=>{if(!exiting){
-            refreshSurface=true;
+            ResumeDisplay();
             connection.Start();Scan();
         }}));
+    }
+    void ResumeDisplay(){
+        nextPlaybackCheck=After(4);missingPlayback=0;
+        tray?.Resume();
+        bool reopen=Showing;
+        first.Park();
+        repairStage=0;
+        refreshSurface=false;
+        // The desktop compositor and the WPF child can both be stale even
+        // though their HWNDs still report visible and have valid bounds.
+        ResetSurface(true);
+        if(reopen){
+            SetAnchor();
+            first.Reveal(Get<Grid>("Body"),()=>{Place();Render();},false);
+        }else Product();
+    }
+    void ResetSurface(bool glass){
+        var old=surface;surface=null;
+        try{old?.Dispose();}catch(System.Runtime.InteropServices.COMException){}
+        if(glass){
+            try{surface=new Surface(this,view);GlassError=null;Apply();return;}
+            catch(Exception e)when(e is InvalidOperationException or System.ComponentModel.Win32Exception or System.Runtime.InteropServices.COMException){
+                surface?.Dispose();surface=null;
+            }
+        }
+        GlassError="Layered surface unavailable";
+        HwndSource.FromHwnd(new WindowInteropHelper(this).Handle).CompositionTarget.RenderMode=RenderMode.SoftwareOnly;
+        Content=view;Apply();
     }
     internal void Quit(){
         if(exiting)return;
@@ -296,30 +358,56 @@ internal sealed partial class Panel : Window
         }
         // If even a new layered target failed, keep the controls usable on
         // the host itself. This fallback lasts only for this process.
-        surface.Dispose();surface=null;
-        GlassError="Layered surface unavailable";
-        Content=view;Apply();
+        ResetSurface(false);
     }
     void CheckSurface(){
-        if(exiting||surface==null||!Showing||first.Waiting||first.Entering||first.Cloaked||view.Opacity<.99)return;
-        if(!surface.Missing(Get<Grid>("Header"))){refreshSurface=false;repairStage=0;return;}
+        if(exiting)return;
+        if(first.Stalled){
+            bool hide=first.Leaving;
+            first.Park();
+            if(hide){Product();return;}
+            ResetSurface(false);
+            first.RevealPlain(()=>{SetAnchor();Place();Render();});
+            return;
+        }
+        if(!Showing||first.Waiting||first.Entering)return;
+        if(first.Cloaked||view.Opacity<.99){
+            first.Park();first.Reveal(Get<Grid>("Body"),()=>{Place();Render();},false);
+            return;
+        }
+        if(surface==null)return;
+        bool black=verifyFrames>0&&surface.BlackMark(Get<Border>("BrandMark"));
+        if(verifyFrames>0)verifyFrames--;
+        if(!black&&!refreshSurface&&!surface.Missing(Get<Grid>("Header"))){
+            if(verifyFrames==0)repairStage=0;
+            return;
+        }
         first.Park();
-        RefreshContent();
+        if(black){
+            refreshSurface=false;
+            ResetSurface(repairStage++==0);
+        }else RefreshContent();
         first.Reveal(Get<Grid>("Body"),()=>{Place();Render();},false);
     }
     internal void Present(){
         if(exiting)return;
+        if(WindowState==WindowState.Minimized)WindowState=WindowState.Normal;
+        if(first.Stalled)CheckSurface();
         if(!Showing){
             hover?.ParkPreview();
-            if(refreshSurface&&first.Parked)RefreshContent();
+            if(first.Parked&&parkedAt!=0&&Now-parkedAt>60L*Stopwatch.Frequency){
+                refreshSurface=false;repairStage=0;
+                ResetSurface(true);
+            }else if(refreshSurface&&first.Parked)RefreshContent();
+            parkedAt=0;
             SetAnchor();
             first.Reveal(Get<Grid>("Body"),()=>{Place();Render();},options[4]==1&&SystemParameters.ClientAreaAnimation,()=>Activate());
-        }else if(!first.Waiting)Activate();
+        }else if(!first.Waiting){CheckSurface();if(!first.Waiting){Place();Activate();}}
 
     }
     void Conceal(){
         if(!Showing)return;
-        first.Dismiss(Animates,Product);
+        first.Dismiss(Animates,()=>{parkedAt=Now;Product();});
         Get<Grid>("Home").BeginAnimation(OpacityProperty,null);
         Get<StackPanel>("Settings").BeginAnimation(OpacityProperty,null);
         Save();EndPreview();
@@ -333,6 +421,13 @@ internal sealed partial class Panel : Window
     void Toggle(bool resetSizes){
         hover?.ParkPreview();
         if(resetSizes){ResetSizes();Present();return;}
+        if(Showing&&!first.Waiting&&!first.Entering&&surface?.BlackMark(Get<Border>("BrandMark"))==true){
+            verifyFrames=2;CheckSurface();return;
+        }
+        if(first.Stalled||WindowState==WindowState.Minimized||Showing&&
+           (refreshSurface||first.Waiting||first.Cloaked||surface?.Missing(Get<Grid>("Header"))==true)){
+            Present();return;
+        }
         if(Showing)Conceal();else Present();
     }
     void Settings(bool open)

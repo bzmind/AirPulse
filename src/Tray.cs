@@ -89,6 +89,11 @@ internal sealed class Tray : IDisposable
         modern=registered&&Shell_NotifyIconW(SetVersion,ref data);
         if(registered&&modern)retry.Stop();else retry.Start();
     }
+    internal void Resume(){
+        StopHover();previousAction=0;pixelSize=0;
+        modern=false;registered=false;
+        Publish();
+    }
     internal Rectangle IconRect(){
         var key=new Identifier{Size=Marshal.SizeOf<Identifier>(),Window=source.Handle,Id=Id};
         if(Shell_NotifyIconGetRect(ref key,out var r)!=0||r.Right<=r.Left||r.Bottom<=r.Top)return Rectangle.Empty;

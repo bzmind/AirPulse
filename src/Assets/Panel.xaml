@@ -105,7 +105,7 @@
   <Grid.RowDefinitions><RowDefinition Height="42"/><RowDefinition Height="*"/></Grid.RowDefinitions>
   <Grid Name="Header" Background="#02000000">
    <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="4,0">
-    <Border Width="30" Height="30" CornerRadius="9" Background="#050505" BorderBrush="#44FFFFFF" BorderThickness="1">
+    <Border Name="BrandMark" Width="30" Height="30" CornerRadius="9" Background="#050505" BorderBrush="#44FFFFFF" BorderThickness="1">
      <Path Data="M 0 8 L 0 11 M 4.5 5 L 4.5 14 M 9 1 L 9 18 M 13.5 5 L 13.5 14 M 18 8 L 18 11" Margin="5,4,0,0" Stroke="White" StrokeThickness="2.4" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
     </Border>
     <Grid Margin="11,0,0,0" VerticalAlignment="Center">
@@ -133,6 +133,12 @@
    <Grid Grid.Row="1">
     <Grid Name="Scene" Width="430" HorizontalAlignment="Center" IsHitTestVisible="False"/>
     <Canvas Name="Labels" Panel.ZIndex="100" SnapsToDevicePixels="True"/>
+    <Button Name="AudioStatus" Panel.ZIndex="101" Visibility="Collapsed" VerticalAlignment="Bottom"
+            Margin="0,0,0,12" Width="248" FontFamily="Segoe UI" FontSize="13" Background="#EA202020"
+            Content="Audio unavailable  ·  Sound settings" ToolTip="Windows has no active playback output for these AirPods."/>
+    <Button Name="RecoverBattery" Panel.ZIndex="101" Visibility="Collapsed" VerticalAlignment="Bottom"
+            Margin="0,0,0,12" Width="218" FontFamily="Segoe UI" FontSize="13" Background="#EA202020"
+            Content="Start battery service" ToolTip="Starting the service may briefly interrupt Bluetooth."/>
    </Grid>
   </Grid>
   <StackPanel Grid.Row="1" Name="Settings" Visibility="Collapsed" Margin="2,16,2,10">
