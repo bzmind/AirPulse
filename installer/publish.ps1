@@ -28,7 +28,7 @@ $null=Invoke-RestMethod "$api/releases/$($draft.id)" -Headers $headers -Method P
 $latest=Invoke-RestMethod "$api/releases/latest" -Headers $headers
 if($latest.id -ne $draft.id -or $latest.assets.Count -ne 1 -or $latest.assets[0].id -ne $asset.id){throw 'Latest release mismatch.'}
 $download=".build/verified-$version.exe"
-Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $download -UseBasicParsing
+Invoke-WebRequest -Uri $latest.assets[0].browser_download_url -OutFile $download -UseBasicParsing -MaximumRetryCount 3 -RetryIntervalSec 3
 if((Get-FileHash $download).Hash -ne $hash){throw 'Public download verification failed.'}
 if($previous.Count){
     $old=$previous[0]
