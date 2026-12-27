@@ -44,7 +44,7 @@ internal sealed class Tray : IDisposable
     bool useAnchor;
     IntPtr anchorWindow;
     [DllImport("user32.dll")]static extern IntPtr WindowFromPoint(Point point);
-    int previousAction;
+    int previousAction,previousTime;
     Icon? current;
     string? last;
     int pixelSize,measuredAt;
@@ -125,11 +125,14 @@ internal sealed class Tray : IDisposable
     void Click(bool right,int message){
         StopHover();blocked=true;watch.Start();
         // Explorer can send WM_LBUTTONUP and NIN_SELECT for one gesture.
-        // Reset on mouse-down rather than guessing from the click interval.
-        if((message==0x202&&previousAction==Select)||(message==Select&&previousAction==0x202)){
+        // Mouse-down always starts a new gesture. Never pair a lone callback
+        // with a different gesture after Explorer was idle or resumed.
+        int now=Environment.TickCount;
+        if(unchecked((uint)(now-previousTime))<350&&
+            ((message==0x202&&previousAction==Select)||(message==Select&&previousAction==0x202))){
             previousAction=0;return;
         }
-        previousAction=message;
+        previousAction=message;previousTime=now;
         if(right)menu();else toggle();
     }
     IntPtr Receive(IntPtr hwnd,int message,IntPtr wp,IntPtr lp,ref bool handled){

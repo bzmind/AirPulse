@@ -34,7 +34,7 @@ internal static class WindowCorners
         double pixels=scale*dpi.DpiScaleX;
         // The system region is binary. Keep it outside the fractional edge
         // so Composition and WPF can blend all partially covered pixels.
-        int d=(int)Math.Max(0,Math.Floor(2*radius*pixels)-(surface==null?0:12));
+        int d=(int)Math.Max(0,Math.Floor(2*radius*pixels)-(surface?.Glass==true?12:0));
         // A new compositor needs its own clip even at identical window bounds.
         var key=(w,h,pixels,radius,root.Width,root.Height,surface);
         if(Equals(root.GetValue(ShapeKey),key))return;

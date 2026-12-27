@@ -138,8 +138,7 @@ internal sealed partial class Panel : Window
         PreviewKeyDown+=Escape;view.PreviewKeyDown+=Escape;
         SourceInitialized+=(_,_)=>{
             HwndSource.FromHwnd(new WindowInteropHelper(this).Handle).AddHook(DisplayMessage);
-            try{surface=new Surface(this,view);}
-            catch(Exception e){GlassError=e.Message; if(Content==null&&PresentationSource.FromVisual(view)==null)Content=view;}
+            ResetSurface(true);
             Get<Border>("Noise").Background=Glass.Grain(VisualTreeHelper.GetDpi(this).DpiScaleX);
             Apply();
         };
@@ -315,25 +314,40 @@ internal sealed partial class Panel : Window
         bool reopen=Showing;
         first.Park();
         repairStage=0;
-        refreshSurface=false;
-        // The desktop compositor and the WPF child can both be stale even
-        // though their HWNDs still report visible and have valid bounds.
-        ResetSurface(true);
+        // While asleep the desktop may not be ready to create targets yet.
+        // Renew the controls on demand, retaining a working compositor.
+        refreshSurface=true;
         if(reopen){
+            RenewControls();
             SetAnchor();
             first.Reveal(Get<Grid>("Body"),()=>{Place();Render();},false);
         }else Product();
     }
+    static bool GraphicsFailure(Exception e)=>e is InvalidOperationException or System.ComponentModel.Win32Exception
+        or System.Runtime.InteropServices.COMException or ArgumentException;
+    void RenewControls(){
+        refreshSurface=false;repairStage=0;
+        if(surface?.Glass==true){
+            try{surface.Rebuild(view);return;}
+            catch(Exception e)when(GraphicsFailure(e)){}
+        }
+        ResetSurface(true);
+    }
     void ResetSurface(bool glass){
         var old=surface;surface=null;
-        try{old?.Dispose();}catch(System.Runtime.InteropServices.COMException){}
+        try{old?.Dispose();}catch(Exception e)when(GraphicsFailure(e)){}
         if(glass){
-            try{surface=new Surface(this,view);GlassError=null;Apply();return;}
-            catch(Exception e)when(e is InvalidOperationException or System.ComponentModel.Win32Exception or System.Runtime.InteropServices.COMException){
+            try{surface=new Surface(this,view);Background=Brushes.Transparent;GlassError=null;Apply();return;}
+            catch(Exception e)when(GraphicsFailure(e)){
                 surface?.Dispose();surface=null;
             }
         }
         GlassError="Layered surface unavailable";
+        // Keep an independently sized and verifiable controls HWND even when
+        // Composition is unavailable. A transparent glass host alone can be invisible.
+        try{surface=new Surface(this,view,false);Apply();return;}
+        catch(Exception e)when(GraphicsFailure(e)){surface?.Dispose();surface=null;}
+        Background=Brushes.Black;
         HwndSource.FromHwnd(new WindowInteropHelper(this).Handle).CompositionTarget.RenderMode=RenderMode.SoftwareOnly;
         Content=view;Apply();
     }
@@ -351,13 +365,11 @@ internal sealed partial class Panel : Window
     }
     void RefreshContent(){
         refreshSurface=false;
-        if(surface==null)return;
+        if(surface==null){ResetSurface(true);return;}
         if(repairStage++==0){
             try{surface.Rebuild(view);return;}
             catch(Exception e)when(e is InvalidOperationException or System.ComponentModel.Win32Exception or System.Runtime.InteropServices.COMException){}
         }
-        // If even a new layered target failed, keep the controls usable on
-        // the host itself. This fallback lasts only for this process.
         ResetSurface(false);
     }
     void CheckSurface(){
@@ -375,7 +387,10 @@ internal sealed partial class Panel : Window
             first.Park();first.Reveal(Get<Grid>("Body"),()=>{Place();Render();},false);
             return;
         }
-        if(surface==null)return;
+        if(surface==null){
+            if(verifyFrames>0){verifyFrames=0;ResetSurface(false);Place();Render();}
+            return;
+        }
         bool black=verifyFrames>0&&surface.BlackMark(Get<Border>("BrandMark"));
         if(verifyFrames>0)verifyFrames--;
         if(!black&&!refreshSurface&&!surface.Missing(Get<Grid>("Header"))){
@@ -395,10 +410,8 @@ internal sealed partial class Panel : Window
         if(first.Stalled)CheckSurface();
         if(!Showing){
             hover?.ParkPreview();
-            if(first.Parked&&parkedAt!=0&&Now-parkedAt>60L*Stopwatch.Frequency){
-                refreshSurface=false;repairStage=0;
-                ResetSurface(true);
-            }else if(refreshSurface&&first.Parked)RefreshContent();
+            if(first.Parked&&(refreshSurface||surface?.Glass!=true||
+                parkedAt!=0&&Now-parkedAt>60L*Stopwatch.Frequency))RenewControls();
             parkedAt=0;
             SetAnchor();
             first.Reveal(Get<Grid>("Body"),()=>{Place();Render();},options[4]==1&&SystemParameters.ClientAreaAnimation,()=>Activate());
@@ -421,6 +434,9 @@ internal sealed partial class Panel : Window
     void Toggle(bool resetSizes){
         hover?.ParkPreview();
         if(resetSizes){ResetSizes();Present();return;}
+        if(Showing&&surface==null){
+            first.Park();Present();return;
+        }
         if(Showing&&!first.Waiting&&!first.Entering&&surface?.BlackMark(Get<Border>("BrandMark"))==true){
             verifyFrames=2;CheckSurface();return;
         }

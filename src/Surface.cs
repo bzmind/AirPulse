@@ -12,27 +12,33 @@ internal sealed class Surface : IDisposable
     [DllImport("user32.dll")]static extern bool SetWindowPos(IntPtr hwnd,IntPtr after,int x,int y,int w,int h,uint flags);
     [DllImport("user32.dll")]static extern IntPtr WindowFromPoint(System.Drawing.Point point);
     HwndSource child;
-    readonly Backdrop backdrop;
+    readonly Backdrop? backdrop;
+    internal bool Glass=>backdrop!=null;
     readonly Window host;
-    internal Surface(Window host,FrameworkElement content){
+    internal Surface(Window host,FrameworkElement content,bool glass=true){
         this.host=host;
         var hwnd=new WindowInteropHelper(host).Handle;
-        var m=new Margin{L=-1};
+        var m=new Margin{L=glass?-1:0};
         DwmExtendFrameIntoClientArea(hwnd,ref m);
-        HwndSource.FromHwnd(hwnd).CompositionTarget.BackgroundColor=Colors.Transparent;
-        backdrop=new Backdrop(hwnd);
-        child=CreateChild(hwnd);
-        host.Content=null;
-        child.RootVisual=content;
+        HwndSource.FromHwnd(hwnd).CompositionTarget.BackgroundColor=glass?Colors.Transparent:Colors.Black;
+        if(glass)backdrop=new Backdrop(hwnd);
+        try{
+            child=CreateChild(hwnd);
+            host.Content=null;
+            child.RootVisual=content;
+        }catch{
+            child?.Dispose();backdrop?.Dispose();throw;
+        }
         host.SizeChanged+=Resize;
         host.DpiChanged+=Dpi;
         Resize(null,null);
     }
     HwndSource CreateChild(IntPtr hwnd){
         var source=new HwndSource(new HwndSourceParameters("AirPulse controls"){
-            ParentWindow=hwnd,WindowStyle=0x50000000,UsesPerPixelTransparency=true,
+            ParentWindow=hwnd,WindowStyle=0x50000000,UsesPerPixelTransparency=Glass,
             PositionX=0,PositionY=0,Width=(int)host.Width,Height=(int)host.Height});
-        source.CompositionTarget.BackgroundColor=Colors.Transparent;
+        if(!Glass)source.CompositionTarget.RenderMode=RenderMode.SoftwareOnly;
+        source.CompositionTarget.BackgroundColor=Glass?Colors.Transparent:Colors.Black;
         return source;
     }
     // A lost layered bitmap can leave both HWNDs visible with correct bounds.
@@ -40,7 +46,8 @@ internal sealed class Surface : IDisposable
     // Ignore a different top-level window covering the app.
     internal bool Missing(FrameworkElement header){
         if(child.IsDisposed||child.RootVisual==null)return true;
-        if(!header.IsVisible||header.ActualWidth<8||header.ActualHeight<4)return false;
+        if(!header.IsVisible||header.ActualWidth<8||header.ActualHeight<4||
+           PresentationSource.FromVisual(header)!=child)return true;
         var parent=new WindowInteropHelper(host).Handle;
         for(int i=1;i<=3;i++){
             var p=header.PointToScreen(new Point(header.ActualWidth*i/4,header.ActualHeight/2));
@@ -74,8 +81,13 @@ internal sealed class Surface : IDisposable
         var fresh=CreateChild(new WindowInteropHelper(host).Handle);
         var old=child;
         if(!old.IsDisposed)old.RootVisual=null;
+        try{fresh.RootVisual=content;}
+        catch{
+            fresh.Dispose();
+            if(!old.IsDisposed)old.RootVisual=content;
+            throw;
+        }
         child=fresh;
-        child.RootVisual=content;
         old.Dispose();
         Resize(null,null);
     }
@@ -85,13 +97,13 @@ internal sealed class Surface : IDisposable
         var dpi=VisualTreeHelper.GetDpi(host);
         SetWindowPos(child.Handle,IntPtr.Zero,0,0,(int)Math.Round(host.Width*dpi.DpiScaleX),(int)Math.Round(host.Height*dpi.DpiScaleY),20);
     }
-    internal void Clip(float width,float height,float radius)=>backdrop.Clip(width,height,radius);
+    internal void Clip(float width,float height,float radius)=>backdrop?.Clip(width,height,radius);
     internal void AddHook(HwndSourceHook hook)=>child.AddHook(hook);
-    internal System.Threading.Tasks.Task CommitAsync()=>backdrop.CommitAsync();
-    internal void Set(double blur,double acrylic)=>backdrop.Set(blur,acrylic);
+    internal System.Threading.Tasks.Task CommitAsync()=>backdrop?.CommitAsync()??System.Threading.Tasks.Task.CompletedTask;
+    internal void Set(double blur,double acrylic)=>backdrop?.Set(blur,acrylic);
     public void Dispose(){
         host.SizeChanged-=Resize;host.DpiChanged-=Dpi;
         if(!child.IsDisposed)child.RootVisual=null;
-        child.Dispose();backdrop.Dispose();
+        child.Dispose();backdrop?.Dispose();
     }
 }

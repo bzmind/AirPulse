@@ -825,13 +825,14 @@ internal sealed partial class Panel
         Topmost=false;
         Console.WriteLine("OK recovered missing child over glass and renewed parked target on resume");
         var oldSurface=surface;
+        var oldControls=PresentationSource.FromVisual(view);
         ResumeDisplay();await Ready();
-        if(surface==null||surface==oldSurface||surface.Missing(header))throw new Exception("Visible resume failed "+GlassError);
+        if(surface!=oldSurface||oldControls==PresentationSource.FromVisual(view)||surface.Missing(header))throw new Exception("Visible resume failed "+GlassError);
         Conceal();ResumeDisplay();
         if(Showing||!this.first.Cloaked)throw new Exception("Sleep during dismiss reopened the window");
         Toggle(false);ResumeDisplay();await Ready();
         if(surface==null||surface.Missing(header))throw new Exception("Resume during tray activation failed");
-        Console.WriteLine("OK fresh compositor on resume while visible, closing and reopening");
+        Console.WriteLine("OK renewed controls on resume while visible, closing and reopening");
         Topmost=true;Activate();
         await Task.Delay(150);
         var mark=Get<Border>("BrandMark");
@@ -846,11 +847,28 @@ internal sealed partial class Panel
         await Ready();await Task.Delay(140);
         if(surface==null||surface==broken||surface.BlackMark(mark))throw new Exception("Black frame not restored");
         var priorSurface=surface;
+        oldControls=PresentationSource.FromVisual(view);
         Conceal();await Task.Delay(240);
+        ResumeDisplay();ResumeDisplay();
+        if(Showing||oldControls!=PresentationSource.FromVisual(view))throw new Exception("Hidden resume recreated graphics prematurely");
         parkedAt=Now-61L*Stopwatch.Frequency;
         Toggle(false);await Ready();await Task.Delay(130);
-        if(surface==null||surface==priorSurface||surface.BlackMark(mark))throw new Exception("Idle reveal failed");
+        if(surface!=priorSurface||oldControls==PresentationSource.FromVisual(view)||surface.BlackMark(mark))throw new Exception("Idle reveal failed");
         Console.WriteLine("OK black frame with intact hit testing and long-idle reopen");
+        this.first.Park();ResetSurface(false);
+        this.first.RevealPlain(()=>{Place();Render();});
+        await Task.Delay(250);
+        if(surface==null||surface.Glass||surface.Missing(header)||surface.BlackMark(mark))
+            throw new Exception("No visible software controls after compositor failure");
+        Conceal();await Task.Delay(230);
+        Toggle(false);await Ready();await Task.Delay(140);
+        if(surface==null||!surface.Glass||surface.Missing(header)||surface.BlackMark(mark))
+            throw new Exception("Tray could not recover normal glass after software fallback");
+        surface.Dispose();surface=null;Content=view;
+        Toggle(false);await Ready();await Task.Delay(140);
+        if(surface==null||!surface.Glass||surface.Missing(header)||surface.BlackMark(mark))
+            throw new Exception("Tray did not recover a visible host without the controls HWND");
+        Console.WriteLine("OK independent software output, missing child recovery and glass restoration");
         Topmost=false;
         void Click(string name)=>Btn(name).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
         Click("Gear");view.UpdateLayout();
@@ -1308,6 +1326,11 @@ internal sealed partial class Panel
             probe.Dispatch(0x202,center);
             await Task.Delay(185);
             if(Showing||hover.Displayed||selections!=2)throw new Exception($"Reverse duplicate: {selections} selections, main={Showing}, hover={hover.Displayed}");
+            probe.Dispatch(0x202,center);
+            await Ready();await Task.Delay(410);
+            probe.Dispatch(0x400,center);
+            await Task.Delay(185);
+            if(Showing||selections!=4)throw new Exception("Stale tray callback suppressed a new gesture");
             Console.WriteLine("OK simulated shell enter, leave, missing-close guard and duplicate click pairs");
         }
         Console.WriteLine("OK scale previews, reset, cloaked first frames, tray registration");
