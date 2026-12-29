@@ -17,6 +17,22 @@ internal sealed class ParticleFlow
     bool running;
     TimeSpan lastFrame=TimeSpan.MinValue;
     double phase,speed=1,target=1,pulse=2;
+    readonly Viewport3D scene;
+    readonly ModelVisual3D[] original=new ModelVisual3D[10];
+    readonly FlatField projected;
+    sealed class FlatField:FrameworkElement {
+        readonly ParticleFlow owner;
+        internal FlatField(ParticleFlow flow){owner=flow;ClipToBounds=true;IsHitTestVisible=false;}
+        protected override void OnRender(DrawingContext dc){
+            foreach(var layer in owner.layers)layer.Paint(dc,ActualWidth,ActualHeight);
+        }
+    }
+    internal void Projected(bool on){
+        if(on==(projected.Visibility==Visibility.Visible))return;
+        projected.Visibility=on?Visibility.Visible:Visibility.Collapsed;
+        if(on)scene.Children.Clear();
+        else foreach(var item in original)scene.Children.Add(item);
+    }
     internal ParticleFlow(Grid host){
         var viewport=new Viewport3D{Camera=new PerspectiveCamera(new Point3D(0,0,555),
             new Vector3D(0,0,-1),new Vector3D(0,1,0),38.72),IsHitTestVisible=false};
@@ -26,7 +42,13 @@ internal sealed class ParticleFlow
         fade.Freeze();viewport.OpacityMask=fade;
         var random=new Random(2731);
         for(int i=0;i<layers.Length;i++)layers[i]=new StreamLayer(viewport,random,i);
+        scene=viewport;
+        for(int i=0;i<10;i++)original[i]=(ModelVisual3D)scene.Children[i];
         host.Children.Add(viewport);
+        projected=new FlatField(this){Visibility=Visibility.Collapsed};
+        projected.SetBinding(UIElement.OpacityProperty,new System.Windows.Data.Binding("Opacity"){Source=viewport});
+        projected.OpacityMask=fade;
+        host.Children.Add(projected);
         host.Unloaded+=(_,_)=>Listen(false);
     }
     void Listen(bool active){
@@ -43,6 +65,7 @@ internal sealed class ParticleFlow
         speed+=(target-speed)*(1-Exp(-dt*3));
         phase+=dt*speed;pulse+=dt;
         foreach(var layer in layers)layer.Project(phase,pulse);
+        if(projected.IsVisible)projected.InvalidateVisual();
     }
     internal void Update(bool searching,bool run,bool burst){
         target=searching?2.45:1;
@@ -121,6 +144,14 @@ internal sealed class ParticleFlow
                 positions[k++]=new Point3D(p.X+r,p.Y+r,p.Z);
             }
             mesh.Positions=positions;
+        }
+        internal void Paint(DrawingContext dc,double width,double height){
+            double focal=width/(2*Tan(38.72*PI/360));
+            for(int i=0;i<positions.Count;i+=4){
+                var p=positions[i];double f=focal/(555-p.Z);
+                double d=(positions[i+2].X-p.X)*f;
+                dc.DrawRectangle(light,null,new Rect(width/2+p.X*f,height/2-p.Y*f,d,d));
+            }
         }
         internal void Set(bool searching,bool run){
             double alpha=weight*(searching?.93:.76);

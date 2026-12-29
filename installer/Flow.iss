@@ -1,27 +1,36 @@
-// The only policy for installation, shared with the dry-run test wizard.
-// 0 = success, 10 = incomplete, 12 = reboot, 20 = unsupported, 21 = partial USBip.
-function ConfigureBluetooth(): Integer;
+// Shared with the dry-run installer. Probe and check prerequisites before
+// copying service files. Never take ownership of a pre-existing installation.
+var RepairExisting, OnBoot: Boolean;
+
+function PrepareBluetooth(): Integer;
 var Code: Integer;
-    Action: String;
 begin
-  Result := 10;
-  if ServiceExists() then exit;
-  Code := CheckRadio();
-  Log('Adapter check returned ' + IntToStr(Code));
-  if Code <> 0 then begin
-    if (Code = 20) or (Code = 22) then Result := 20;
-    exit;
-  end;
-  Action := 'Install';
-  if not HasUsbCli() and not HasUsbDriver() then begin
+  OnBoot := False;
+  RepairExisting := ServiceExists();
+  Result := ProbeBluetooth();
+  Log('Bluetooth preflight returned ' + IntToStr(Result));
+  if Result <> 0 then exit;
+  if RepairExisting <> ServiceExists() then begin Result := 25; exit; end;
+  if not HasUsbCli() or not HasUsbDriver() then begin
     Code := InstallUsb();
     Log('USBip returned ' + IntToStr(Code));
-    if Code = 3010 then Action := 'OnBoot'
-    else if Code <> 0 then exit;
+    if Code = 3010 then OnBoot := True
+    else if Code <> 0 then begin Result := 21; exit; end;
   end;
-  if not HasUsbCli() or not HasUsbDriver() then begin
-    Result := 21; exit;
+  if not HasUsbCli() or not HasUsbDriver() then Result := 21;
+  if RepairExisting <> ServiceExists() then Result := 25;
+end;
+
+function ConfigureBluetooth(): Integer;
+var Action: String;
+begin
+  Result := 25;
+  if RepairExisting <> ServiceExists() then exit;
+  if RepairExisting then begin
+    if OnBoot then Action := 'RepairOnBoot' else Action := 'Repair';
+  end else begin
+    if OnBoot then Action := 'OnBoot' else Action := 'Install';
   end;
-  if ServiceExists() or not ServiceAction(Action) then exit;
-  if Action = 'OnBoot' then Result := 12 else Result := 0;
+  Result := ServiceAction(Action);
+  if (Result = 0) and OnBoot then Result := 12;
 end;

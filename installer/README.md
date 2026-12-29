@@ -1,21 +1,23 @@
-# AirPulse installer
+# AirPulse setup
 
-**AirPulse-Setup.exe** installs AirPulse for the current Windows user and adds a Start menu shortcut. AAP is required for battery readings. Proximity events help animate the case and earbuds. If the service disconnects, live readings stop. The main window labels previous AAP values as cached.
+Pair your AirPods in Windows, then run **AirPulse-Setup.exe**. Approve the administrator prompt if Windows asks. A driver change can briefly disconnect Bluetooth devices, so have a wired input device available if needed. If setup requests a restart, restart Windows before opening AirPulse.
 
-## Precise readings
+## Automatic startup
 
-Pair your earbuds first. Use a wired input device if you rely on a Bluetooth keyboard or mouse. Create a restore point before installing USBip. Setup may temporarily interrupt Bluetooth while the service switches the USB adapter to WinUSB.
+Setup checks for a compatible USB Bluetooth adapter and paired AirPods before installing [usbip-win2 0.9.8.1 x64](https://github.com/vadimgrn/usbip-win2/releases/tag/v.0.9.8.1) and the standalone [AirPods Native 0.4.4](https://github.com/Gumko/airpods-native-win/releases/tag/v0.4.4) AAP service. A healthy installation is reused. For a recognized installation, setup can correct startup settings and start a stopped service without replacing the other app's files.
 
-- With no existing service, setup launches an elevated installer for **AirPulse Bluetooth**. It checks adapter compatibility before installing [usbip-win2 0.9.8.1 x64](https://github.com/vadimgrn/usbip-win2/releases/tag/v.0.9.8.1) and registering the standalone [AirPods Native 0.4.4](https://github.com/Gumko/airpods-native-win/releases/tag/v0.4.4) service. The Native GUI is excluded. If USBip requests a restart, the service is configured to start on the next boot. Setup never restarts Windows automatically.
-- If **AirPodsHci** already exists, setup leaves it and its drivers alone. In `services.msc`, check that **AirPods Bluetooth** is running and set to Automatic. A running service alone does not guarantee a live AAP connection. If the existing service belongs to AirPods Native, removing that app may remove the service too. Rerun AirPulse Setup afterward.
-- Setup stops if the Bluetooth components cannot be installed or verified. If an existing service is stopped, start it before retrying. A missing case reading generally requires opening the lid with a bud inside.
+Windows starts the service automatically at boot. AirPulse connects to it whenever you open the app, including while Windows is still starting. **Run at startup** in AirPulse controls only the tray app. No separate widget or manual service launch is required.
+
+Setup checks that the current account can receive a status message, even with the earbuds asleep. After a required reboot, AirPulse connects when the service comes up. For live readings, connect your AirPods. For case readings, open the lid with an earbud inside.
+
+Windows retries transient startup failures twice. After repeated failures, the recovery action attempts to restore native Bluetooth. If the adapter is incompatible, another app removed the service, or setup cannot verify Bluetooth support, check pairing and run setup again. AirPulse never reinstalls drivers on launch or exit.
 
 ## Removal
 
-Exit AirPulse from the tray. In Windows **Settings → Apps → Installed apps**, uninstall **AirPulse**. This leaves shared Bluetooth components intact. If installed by this package, uninstall **AirPulse Bluetooth** separately to stop its service and restore the adapter. Keep USBip installed until Bluetooth recovery is complete. Remove **USBip** only if no other software needs it. Never manually delete the driver backup.
+Exit AirPulse from the tray. In **Settings → Apps → Installed apps**, uninstall **AirPulse**. Shared Bluetooth components stay installed. If this package installed **AirPulse Bluetooth**, uninstall that entry separately to restore the adapter. Keep USBip installed until Bluetooth recovery finishes. Remove **USBip** only if no other software needs it.
 
 ## Build and test
 
-On Windows x64, use the .NET 10 SDK and Inno Setup 7.1.1. From the project root, run `.\build.ps1`, then `.\installer\build.ps1 -Compiler 'path\to\ISCC.exe' -Service 'path\to\airpods-hci-service.exe' -Usbip 'path\to\USBip-0.9.8.1-x64.exe'`. The service binary comes from the official 0.4.4 installation. The build pins both dependencies by SHA-256 and checks USBip's signature.
+Use Windows x64, the .NET 10 SDK and Inno Setup 7.1.1. Run `.\build.ps1` followed by `.\installer\build.ps1 -Compiler 'path\to\ISCC.exe' -Service 'path\to\airpods-hci-service.exe' -Usbip 'path\to\USBip-0.9.8.1-x64.exe'`. The service binary comes from the official 0.4.4 installation. The build pins both dependencies by SHA-256 and checks USBip's signature.
 
-Compile `installer\FlowTests.iss` with ISCC and run `.build\setup\FlowTests.exe /VERYSILENT /NORESTART /LOG=flow.log`. These ten tests run the same decision logic with simulated adapter, driver and service operations. They do not install drivers. The existing-service path and real AAP battery events were tested on Windows. The clean-machine driver path still needs hardware validation.
+Run `.\build.ps1 -Test` and `.\installer\ServiceTests.ps1`. Compile `installer\FlowTests.iss` with ISCC and run `.build\setup\FlowTests.exe /VERYSILENT /NORESTART /LOG=flow.log`. The installer tests simulate service and driver operations. The existing-service path and live AAP readings have been tested on Windows. A first install on a clean machine still needs hardware validation.

@@ -35,6 +35,7 @@ internal sealed class Callout : Canvas
     bool shown;
     internal Point Attached {get;private set;}
     internal bool Shown=>shown;
+    internal FrameworkElement Meter=>meter;
     internal Callout(int index,string name){
         this.index=index;label=name;
         title=new TextBlock{Text=name,FontSize=12,FontWeight=FontWeights.SemiBold,Foreground=accent,HorizontalAlignment=HorizontalAlignment.Center};

@@ -50,7 +50,6 @@ internal sealed class NativeFeed : IDisposable
                 using var pipe=new NamedPipeClientStream(".",name,PipeDirection.InOut,
                     PipeOptions.Asynchronous,TokenImpersonationLevel.Anonymous);
                 pipe.Connect(250);
-                failures=0;
                 bool initial=true,requested=false,hasLevels=false;
                 int? handle=null;
                 using var cancel=token.Register(pipe.Dispose);
@@ -71,6 +70,7 @@ internal sealed class NativeFeed : IDisposable
                         line.SetLength(0);line.Position=0;
                         bool ask=false;
                         if(msg.Kind=="status"){
+                            failures=0;
                             bool changed=handle!=msg.Handle;
                             if(changed||!msg.Connected||msg.Safe)requested=hasLevels=false;
                             if(msg.Safe||changed&&handle.HasValue)early.Clear();
@@ -102,7 +102,7 @@ internal sealed class NativeFeed : IDisposable
                         }
                     }
                 }
-            }catch(Exception e)when(e is IOException or TimeoutException or UnauthorizedAccessException or
+            }catch(Exception e)when(e is IOException or InvalidDataException or TimeoutException or UnauthorizedAccessException or
                 ObjectDisposedException or OperationCanceledException or SerializationException or System.Xml.XmlException){}
             finally{if(online&&!token.IsCancellationRequested)receive(new NativeMessage{Kind="status"});}
             if(!token.IsCancellationRequested){

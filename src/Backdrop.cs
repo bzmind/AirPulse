@@ -121,6 +121,8 @@ internal sealed class Backdrop : IDisposable
         };
         return committed.Task;
     }
+    internal void Park()=>layer.IsVisible=false;
+    internal void Prepare()=>layer.IsVisible=layer.Opacity>0;
     internal void Set(double percent,double strength){
         // HostBackdrop is already diffused. Ramp its contribution from zero,
         // then add independent Gaussian variance as its weight approaches one.

@@ -17,7 +17,8 @@ internal sealed class Studio
     readonly Border halo;
     readonly Grid floor=new();
     readonly UIElement field;
-    bool shown,dust=true,lights=true;
+    bool shown,dust=true,lights=true,live;
+    internal void Live(bool value){live=value;particles.Projected(value&&dust);}
     internal bool Running {get;private set;}
     internal LightState State {get;private set;}
 
@@ -55,6 +56,7 @@ internal sealed class Studio
         if(shown==visible&&State==state&&Running==busy&&dust==showParticles&&lights==showLights)return;
         bool start=run&&(!Running||!lights);
         dust=showParticles;lights=showLights;
+        particles.Projected(live&&dust);
         field.Visibility=dust?Visibility.Visible:Visibility.Collapsed;
         wash.Visibility=floor.Visibility=lights?Visibility.Visible:Visibility.Collapsed;
         bool hit=shown&&motion&&State!=state&&state==LightState.Connected;

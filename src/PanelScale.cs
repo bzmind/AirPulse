@@ -40,7 +40,9 @@ internal sealed partial class Panel
             int x=right?area.Right-r.Width-insetX:area.Left+insetX;
             int y=bottom?area.Bottom-r.Height-insetY:area.Top+insetY;
             WindowCorners.Apply(this,view,WindowCorners.Radius(options[Preferences.MainRound],CompactHeight),surface);
-            WindowLayout.Move(this,Math.Max(area.Left,Math.Min(area.Right-r.Width,x)),Math.Max(area.Top,Math.Min(area.Bottom-r.Height,y)));
+            x=Math.Max(area.Left,Math.Min(area.Right-r.Width,x));
+            y=Math.Max(area.Top,Math.Min(area.Bottom-r.Height,y));
+            if(r.Left!=x||r.Top!=y)WindowLayout.Move(this,x,y);
             Text("FitNote").Text=safety?"Settings stays at 55% for access.":fit+.0001<requested?$"Fitted to screen at {fit*100:0.#}%":"Ctrl+0 resets all sizes.";
         }
     }

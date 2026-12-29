@@ -14,12 +14,26 @@ internal sealed class Surface : IDisposable
     HwndSource child;
     readonly Backdrop? backdrop;
     internal bool Glass=>backdrop!=null;
+    int revision=1,committed;
+    System.Drawing.Rectangle committedBounds;
+    internal bool Prepared=>host is Panel&&Glass&&revision==committed&&WindowLayout.Rect(host)==committedBounds;
     readonly Window host;
+    // The desktop brush supplies the blur. DWM must also honor the
+    // transparent pixels of the entire WPF host, including at activation.
+    static int ExtendFrame(IntPtr hwnd,bool glass){
+        var margin=new Margin{L=glass?-1:0};
+        return DwmExtendFrameIntoClientArea(hwnd,ref margin);
+    }
+    internal void RestoreFrame(IntPtr hwnd){
+        if(!Glass)return;
+        int hr=ExtendFrame(hwnd,true);
+        RenderTrace.Log($"glass frame hr={hr:X8}");
+    }
     internal Surface(Window host,FrameworkElement content,bool glass=true){
         this.host=host;
         var hwnd=new WindowInteropHelper(host).Handle;
-        var m=new Margin{L=glass?-1:0};
-        DwmExtendFrameIntoClientArea(hwnd,ref m);
+        int hr=ExtendFrame(hwnd,glass);
+        if(glass)Marshal.ThrowExceptionForHR(hr);
         HwndSource.FromHwnd(hwnd).CompositionTarget.BackgroundColor=glass?Colors.Transparent:Colors.Black;
         if(glass)backdrop=new Backdrop(hwnd);
         try{
@@ -39,6 +53,7 @@ internal sealed class Surface : IDisposable
             PositionX=0,PositionY=0,Width=(int)host.Width,Height=(int)host.Height});
         if(!Glass)source.CompositionTarget.RenderMode=RenderMode.SoftwareOnly;
         source.CompositionTarget.BackgroundColor=Glass?Colors.Transparent:Colors.Black;
+        if(host is Panel)RenderTrace.Log($"child={source.Handle} mode={source.CompositionTarget.RenderMode} glass={Glass}");
         return source;
     }
     // A lost layered bitmap can leave both HWNDs visible with correct bounds.
@@ -55,27 +70,11 @@ internal sealed class Surface : IDisposable
         }
         return true;
     }
-    // Hit testing alone cannot distinguish a valid child from an opaque black
-    // bitmap. Sample only the interior of the fixed white-on-black app mark.
-    // Skip covered, moving, tiny and off-screen marks. Never retain the pixels.
-    internal bool BlackMark(FrameworkElement mark){
-        if(child.IsDisposed||!mark.IsVisible||mark.ActualWidth<1)return false;
-        var a=mark.PointToScreen(new Point(0,0));
-        var b=mark.PointToScreen(new Point(mark.ActualWidth,mark.ActualHeight));
-        if(b.X-a.X<12||b.Y-a.Y<12)return false;
-        int x=(int)Math.Round((a.X+b.X)*.5)-5,y=(int)Math.Round((a.Y+b.Y)*.5)-2;
-        foreach(int dx in new[]{0,5,9})
-            if(WindowFromPoint(new System.Drawing.Point(x+dx,y+2))!=child.Handle)return false;
-        try{
-            using var patch=new System.Drawing.Bitmap(10,5);
-            using(var g=System.Drawing.Graphics.FromImage(patch))
-                g.CopyFromScreen(x,y,0,0,patch.Size,System.Drawing.CopyPixelOperation.SourceCopy);
-            for(int j=0;j<5;j++)for(int i=0;i<10;i++){
-                var p=patch.GetPixel(i,j);
-                if(p.R>35||p.G>35||p.B>35)return false;
-            }
-            return true;
-        }catch(System.ComponentModel.Win32Exception){return false;}
+    internal FrameCheck Check(FrameworkElement? mark,FrameworkElement? left,FrameworkElement? right)=>
+        FrameCheck.For(child,mark,left,right);
+    internal void Publish(DirectFrame frame,FrameworkElement visual){
+        var dpi=VisualTreeHelper.GetDpi(host);
+        frame.Present(child.Handle,visual,(int)Math.Round(host.Width*dpi.DpiScaleX),(int)Math.Round(host.Height*dpi.DpiScaleY),dpi);
     }
     internal void Rebuild(FrameworkElement content){
         var fresh=CreateChild(new WindowInteropHelper(host).Handle);
@@ -87,6 +86,7 @@ internal sealed class Surface : IDisposable
             if(!old.IsDisposed)old.RootVisual=content;
             throw;
         }
+        revision++;
         child=fresh;
         old.Dispose();
         Resize(null,null);
@@ -94,13 +94,22 @@ internal sealed class Surface : IDisposable
     void Dpi(object sender,DpiChangedEventArgs e)=>host.Dispatcher.BeginInvoke(new Action(()=>Resize(null,null)));
     void Resize(object? sender,SizeChangedEventArgs? e){
         if(child.IsDisposed)return;
+        revision++;
         var dpi=VisualTreeHelper.GetDpi(host);
         SetWindowPos(child.Handle,IntPtr.Zero,0,0,(int)Math.Round(host.Width*dpi.DpiScaleX),(int)Math.Round(host.Height*dpi.DpiScaleY),20);
     }
-    internal void Clip(float width,float height,float radius)=>backdrop?.Clip(width,height,radius);
+    internal void Clip(float width,float height,float radius){revision++;backdrop?.Clip(width,height,radius);}
     internal void AddHook(HwndSourceHook hook)=>child.AddHook(hook);
-    internal System.Threading.Tasks.Task CommitAsync()=>backdrop?.CommitAsync()??System.Threading.Tasks.Task.CompletedTask;
-    internal void Set(double blur,double acrylic)=>backdrop?.Set(blur,acrylic);
+    internal void ParkGlass()=>backdrop?.Park();
+    internal async System.Threading.Tasks.Task CommitAsync(bool force=false){
+        if(backdrop==null||(!force&&Prepared))return;
+        if(force)backdrop.Prepare();
+        int pending=revision;
+        var bounds=WindowLayout.Rect(host);
+        await backdrop.CommitAsync();
+        if(revision==pending){committed=pending;committedBounds=bounds;}
+    }
+    internal void Set(double blur,double acrylic){revision++;backdrop?.Set(blur,acrylic);}
     public void Dispose(){
         host.SizeChanged-=Resize;host.DpiChanged-=Dpi;
         if(!child.IsDisposed)child.RootVisual=null;

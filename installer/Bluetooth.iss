@@ -1,13 +1,16 @@
+#define ServiceDir "{commonpf64}\AirPulse Bluetooth"
 [Setup]
 AppId=AirPulseHci
 AppName=AirPulse Bluetooth
 AppVersion=0.4.4
-DefaultDirName={commonpf64}\AirPulse Bluetooth
-UsePreviousAppDir=no
-DisableDirPage=yes
+CreateAppDir=no
+Uninstallable=InstallingService
+UninstallFilesDir={#ServiceDir}
 DisableProgramGroupPage=yes
-ArchitecturesAllowed=x64compatible
-ArchitecturesInstallIn64BitMode=x64compatible
+; An x86 helper launches WOW64 PowerShell and resolves the wrong Program Files.
+SetupArchitecture=x64
+ArchitecturesAllowed=x64os
+ArchitecturesInstallIn64BitMode=x64os
 MinVersion=10.0.22000
 PrivilegesRequired=admin
 SetupMutex=AirPodsNativeSetup
@@ -23,33 +26,47 @@ SetupIconFile=..\src\Assets\App.ico
 
 [Files]
 Source: "..\.build\setup\USBip-0.9.8.1-x64.exe"; Flags: dontcopy nocompression
-Source: "..\.build\setup\airpods-hci-service.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "service.ps1"; DestDir: "{app}"; Flags: ignoreversion
-Source: "aap-proxy-common.ps1"; DestDir: "{app}"; Flags: ignoreversion
-Source: "*-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\.build\setup\airpods-hci-service.exe"; DestName: "adapter-check.exe"; Flags: dontcopy
+Source: "service.ps1"; DestName: "repair.ps1"; Flags: dontcopy
+Source: "Readiness.ps1"; Flags: dontcopy
+Source: "Recovery.ps1"; Flags: dontcopy
+Source: "aap-proxy-common.ps1"; Flags: dontcopy
+Source: "..\.build\setup\airpods-hci-service.exe"; DestDir: "{#ServiceDir}"; Flags: ignoreversion; Check: InstallingService
+Source: "service.ps1"; DestDir: "{#ServiceDir}"; Flags: ignoreversion; Check: InstallingService
+Source: "Readiness.ps1"; DestDir: "{#ServiceDir}"; Flags: ignoreversion; Check: InstallingService
+Source: "Recovery.ps1"; DestDir: "{#ServiceDir}"; Flags: ignoreversion; Check: InstallingService
+Source: "aap-proxy-common.ps1"; DestDir: "{#ServiceDir}"; Flags: ignoreversion; Check: InstallingService
+Source: "*-LICENSE.txt"; DestDir: "{#ServiceDir}"; Flags: ignoreversion; Check: InstallingService
 
 [Code]
-var Outcome: Integer;
 const ServiceKey = 'SYSTEM\CurrentControlSet\Services\AirPodsHci';
+var Outcome: Integer;
+    InstallFiles: Boolean;
 
-function ServiceAction(Action: String): Boolean;
-var StatusCode: Integer;
+function InstallingService(): Boolean;
 begin
-  StatusCode := -1;
-  Result := Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-    '-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "' +
-    ExpandConstant('{app}\service.ps1') + '" -Action ' + Action,
-    ExpandConstant('{sys}'), SW_HIDE, ewWaitUntilTerminated, StatusCode) and (StatusCode = 0);
-  Log('Service action ' + Action + ' returned ' + IntToStr(StatusCode));
+  Result := InstallFiles;
 end;
 
-function PrepareToInstall(var NeedsRestart: Boolean): String;
+function RunScript(Path, Params: String): Integer;
 begin
-  Result := '';
-  if CompareText(ExpandConstant('{app}'), ExpandConstant('{commonpf64}\AirPulse Bluetooth')) <> 0 then
-    Result := 'Use the default protected Program Files directory.'
-  else if RegKeyExists(HKLM64, ServiceKey) then
-    Result := 'An AirPodsHci service is already registered. Its files will not be replaced.';
+  if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+    '-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "' +
+    ExpandConstant(Path) + '" ' + Params, ExpandConstant('{sys}'), SW_HIDE,
+    ewWaitUntilTerminated, Result) then Result := 10;
+end;
+
+function ServiceAction(Action: String): Integer;
+begin
+  if (Action = 'Repair') or (Action = 'RepairOnBoot') then begin
+    // Only scripts from this elevated package run. No files or uninstall
+    // registration are written over AirPods Native or an existing service.
+    ExtractTemporaryFile('repair.ps1');
+    ExtractTemporaryFile('Recovery.ps1');
+    ExtractTemporaryFile('aap-proxy-common.ps1');
+    Result := RunScript('{tmp}\repair.ps1', '-Action ' + Action);
+  end else Result := RunScript('{#ServiceDir}\service.ps1', '-Action ' + Action);
+  Log('Service action ' + Action + ' returned ' + IntToStr(Result));
 end;
 
 function ServiceExists(): Boolean;
@@ -57,10 +74,11 @@ begin
   Result := RegKeyExists(HKLM64, ServiceKey);
 end;
 
-function CheckRadio(): Integer;
+function ProbeBluetooth(): Integer;
 begin
-  if not Exec(ExpandConstant('{app}\airpods-hci-service.exe'), '--check-adapter',
-     ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, Result) then Result := -1;
+  ExtractTemporaryFile('Readiness.ps1');
+  ExtractTemporaryFile('adapter-check.exe');
+  Result := RunScript('{tmp}\Readiness.ps1', '-Mode Probe');
 end;
 
 function HasUsbCli(): Boolean;
@@ -77,15 +95,22 @@ function InstallUsb(): Integer;
 begin
   ExtractTemporaryFile('USBip-0.9.8.1-x64.exe');
   if not Exec(ExpandConstant('{tmp}\USBip-0.9.8.1-x64.exe'),
-     '/SILENT /NORESTART /RESTARTEXITCODE=3010 /NORESTARTAPPLICATIONS',
-     ExpandConstant('{tmp}'), SW_SHOW, ewWaitUntilTerminated, Result) then Result := -1;
+     '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /RESTARTEXITCODE=3010 /NORESTARTAPPLICATIONS',
+     ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, Result) then Result := 21;
 end;
 
 #include "Flow.iss"
 
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  Result := '';
+  Outcome := PrepareBluetooth();
+  InstallFiles := (Outcome = 0) and not RepairExisting;
+end;
+
 procedure CurStepChanged(Step: TSetupStep);
 begin
-  if Step = ssPostInstall then Outcome := ConfigureBluetooth();
+  if (Step = ssPostInstall) and (Outcome = 0) then Outcome := ConfigureBluetooth();
 end;
 
 function GetCustomSetupExitCode(): Integer;
@@ -95,7 +120,7 @@ end;
 
 function InitializeUninstall(): Boolean;
 begin
-  Result := not RegKeyExists(HKLM64, ServiceKey) or ServiceAction('Remove');
+  Result := not RegKeyExists(HKLM64, ServiceKey) or (ServiceAction('Remove') = 0);
   if not Result then
     SuppressibleMsgBox('Bluetooth recovery could not be verified. Service files have been kept. Restart and try uninstalling again.', mbError, MB_OK, IDOK);
 end;

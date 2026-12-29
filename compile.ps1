@@ -1,4 +1,4 @@
-param([switch]$Test,[switch]$Stage,[switch]$GlassTest,[switch]$CornerTest,[switch]$HoverTest)
+param([switch]$Test,[switch]$Stage,[switch]$GlassTest,[switch]$CornerTest,[switch]$HoverTest,[switch]$FrameTest)
 $ErrorActionPreference='Stop'
 Set-Location $PSScriptRoot
 $env:DOTNET_CLI_HOME="$PSScriptRoot\.build"
@@ -17,6 +17,12 @@ $files=Get-ChildItem src\*.cs | ForEach-Object FullName
 if(!(Test-Path dist)){New-Item -ItemType Directory dist | Out-Null}
 if(!(Test-Path .build)){New-Item -ItemType Directory .build | Out-Null}
 if($Test){$assets+=@("/target:exe","/main:AirPulse.Test","/out:.build\AirPulse.Tests.exe","tools\Test.cs")}
+# Only this optional test needs the MinGW-w64 C++ toolchain and DXGI.
+if($FrameTest){
+    g++ -std=c++17 -O2 -static -shared tools\FrameProbe.cpp -o .build\AirPulse.FrameProbe.dll -ldxgi -ld3d11 -ldxguid
+    if($LASTEXITCODE){exit $LASTEXITCODE}
+    $assets+=@("/target:exe","/main:AirPulse.FrameTest","/out:.build\AirPulse.FrameTest.exe","tools\FrameTest.cs")
+}
 if($Stage){
     if(!(Test-Path .build\release)){New-Item -ItemType Directory .build\release | Out-Null}
     $assets+='/out:.build\release\AirPulse.exe'

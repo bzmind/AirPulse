@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Threading.Tasks;
 using System.Diagnostics;
 using System.Windows;
 using System.Windows.Controls;
@@ -52,6 +53,7 @@ internal sealed partial class Panel : Window
     }
     readonly Studio studio;
     bool lost;
+    internal WindowCorners FrameRegion {get;}=new();
     bool Showing=>first.Open;
     readonly DispatcherTimer timer=new(){Interval=TimeSpan.FromSeconds(1)};
     readonly string file=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"AirPulse","preferences.txt");
@@ -66,8 +68,8 @@ internal sealed partial class Panel : Window
     Surface? surface;
     bool refreshSurface;
     int repairStage;
+    bool desktopChanged,repairing;
     int verifyFrames;
-    long parkedAt;
     bool connected;
     long recover;
     readonly ScanHealth health=new();
@@ -106,6 +108,7 @@ internal sealed partial class Panel : Window
         Content=view;
         first=new FirstFrame(this,view,()=>surface);
         first.Revealed+=()=>{
+            if(needsLive)StartSync();
             verifyFrames=2;
             Dispatcher.BeginInvoke(DispatcherPriority.ContextIdle,new Action(CheckSurface));
         };
@@ -218,6 +221,7 @@ internal sealed partial class Panel : Window
         }
     }
     void ConnectionChanged(bool on){
+        RenderTrace.Log($"bluetooth={on}");
         if(exiting||connected==on)return;
         connected=on;lost=!on;
         nextPlaybackCheck=After(4);missingPlayback=0;
@@ -239,7 +243,7 @@ internal sealed partial class Panel : Window
     bool checkingPlayback;
     async void CheckPlayback(){
         var button=Btn("AudioStatus");
-        if(!connected||string.IsNullOrWhiteSpace(lastName)||Btn("RecoverBattery").Visibility==Visibility.Visible){
+        if(!connected||string.IsNullOrWhiteSpace(lastName)){
             missingPlayback=0;button.Visibility=Visibility.Collapsed;return;
         }
         if(checkingPlayback||Now<nextPlaybackCheck)return;
@@ -251,7 +255,7 @@ internal sealed partial class Panel : Window
             if(exiting||!connected||current!=paired||target!=lastName)return;
             missingPlayback=active==false?Math.Min(2,missingPlayback+1):0;
             nextPlaybackCheck=After(missingPlayback>0?3:8);
-            button.Visibility=missingPlayback==2&&Btn("RecoverBattery").Visibility!=Visibility.Visible?
+            button.Visibility=missingPlayback==2?
                 Visibility.Visible:Visibility.Collapsed;
         }finally{checkingPlayback=false;}
     }
@@ -276,26 +280,28 @@ internal sealed partial class Panel : Window
     }
     void SyncTray(){
         if(!trayReady)return;
-        if(options[Preferences.TrayVisible]==1)tray??=new Tray(Toggle,OpenMenu,TrayHover){ShellPopup=()=>hover?.CheckTooltip()};
+        if(options[Preferences.TrayVisible]==1)tray??=new Tray(Toggle,OpenMenu,TrayHover){
+            ShellPopup=()=>hover?.CheckTooltip(),PowerChanged=QueuePower};
         else{
             hover?.ParkPreview();menu?.Dismiss();
             tray?.Dispose();tray=null;
         }
     }
+    long ignoreResumeUntil;
     internal void Begin(bool startup)
     {
         initiallyHidden=startup&&options[Preferences.HiddenStartup]==1;
         trayReady=true;
         SyncTray();
         SystemEvents.PowerModeChanged+=Power;
-        Btn("RecoverBattery").Click+=(_,_)=>RecoverBattery();
         Btn("AudioStatus").Click+=(_,_)=>{
             try{Process.Start(new ProcessStartInfo("ms-settings:sound"){UseShellExecute=true});}
             catch(System.ComponentModel.Win32Exception e){Error(e);}
         };
         native.Start(msg=>Dispatcher.BeginInvoke(new Action(()=>OnNative(msg))));
         Listen();
-        if(!initiallyHidden)Present();else {SetAnchor();first.Warm(Place);parkedAt=Now;}
+        if(!initiallyHidden)Present();
+        else{SetAnchor();first.Warm(Place);}
         (hover??=new HoverCard(model,options)).Prewarm();
         ContextFlyout.Prewarm();
     }
@@ -303,23 +309,34 @@ internal sealed partial class Panel : Window
         listening=true;timer.Start();connection.Start();Scan();
     }
     void Power(object sender,PowerModeChangedEventArgs args){
-        if(args.Mode==PowerModes.Resume)Dispatcher.BeginInvoke(new Action(()=>{if(!exiting){
+        if(args.Mode==PowerModes.Suspend||args.Mode==PowerModes.Resume)QueuePower(args.Mode==PowerModes.Suspend);
+    }
+    void QueuePower(bool suspend){
+        RenderTrace.Log($"power suspend={suspend}");
+        Dispatcher.BeginInvoke(new Action(()=>{
+            if(exiting)return;
+            if(suspend){ignoreResumeUntil=0;return;}
+            if(Now<ignoreResumeUntil)return;
+            ignoreResumeUntil=After(30);
             ResumeDisplay();
             connection.Start();Scan();
-        }}));
+        }));
     }
     void ResumeDisplay(){
+        RenderTrace.Log($"resume showing={Showing}");
+        StopDirect();needsLive=true;meshUnavailable=false;
         nextPlaybackCheck=After(4);missingPlayback=0;
         tray?.Resume();
         bool reopen=Showing;
         first.Park();
         repairStage=0;
-        // While asleep the desktop may not be ready to create targets yet.
-        // Renew the controls on demand, retaining a working compositor.
+        // A wake can invalidate both the composition target and the child.
+        desktopChanged=true;
         refreshSurface=true;
         if(reopen){
             RenewControls();
             SetAnchor();
+            TraceOpening();
             first.Reveal(Get<Grid>("Body"),()=>{Place();Render();},false);
         }else Product();
     }
@@ -327,18 +344,20 @@ internal sealed partial class Panel : Window
         or System.Runtime.InteropServices.COMException or ArgumentException;
     void RenewControls(){
         refreshSurface=false;repairStage=0;
-        if(surface?.Glass==true){
+        bool replace=desktopChanged;desktopChanged=false;
+        if(!replace&&surface?.Glass==true){
             try{surface.Rebuild(view);return;}
-            catch(Exception e)when(GraphicsFailure(e)){}
+            catch(Exception e)when(GraphicsFailure(e)){RenderTrace.Error("surface",e);}
         }
         ResetSurface(true);
     }
     void ResetSurface(bool glass){
+        RenderTrace.Log($"reset glass={glass}");
         var old=surface;surface=null;
-        try{old?.Dispose();}catch(Exception e)when(GraphicsFailure(e)){}
+        try{old?.Dispose();}catch(Exception e)when(GraphicsFailure(e)){RenderTrace.Error("surface",e);}
         if(glass){
             try{surface=new Surface(this,view);Background=Brushes.Transparent;GlassError=null;Apply();return;}
-            catch(Exception e)when(GraphicsFailure(e)){
+            catch(Exception e)when(GraphicsFailure(e)){RenderTrace.Error("surface",e);
                 surface?.Dispose();surface=null;
             }
         }
@@ -346,13 +365,16 @@ internal sealed partial class Panel : Window
         // Keep an independently sized and verifiable controls HWND even when
         // Composition is unavailable. A transparent glass host alone can be invisible.
         try{surface=new Surface(this,view,false);Apply();return;}
-        catch(Exception e)when(GraphicsFailure(e)){surface?.Dispose();surface=null;}
+        catch(Exception e)when(GraphicsFailure(e)){RenderTrace.Error("surface",e);surface?.Dispose();surface=null;}
         Background=Brushes.Black;
         HwndSource.FromHwnd(new WindowInteropHelper(this).Handle).CompositionTarget.RenderMode=RenderMode.SoftwareOnly;
         Content=view;Apply();
     }
     internal void Quit(){
+        RenderTrace.Log($"quit");
         if(exiting)return;
+        StopDirect();
+        CompositionTarget.Rendering-=CountFrame;
         exiting=true;native.Dispose();
         Save();
         SystemEvents.PowerModeChanged-=Power;
@@ -360,67 +382,155 @@ internal sealed partial class Panel : Window
         Close();Application.Current.Shutdown();
     }
     IntPtr DisplayMessage(IntPtr hwnd,int message,IntPtr wp,IntPtr lp,ref bool handled){
-        if(message is 0x007e or 0x031e)refreshSurface=true; // display or DWM reset
+        if(message is 0x007e or 0x031e){
+            surface?.RestoreFrame(hwnd);
+            refreshSurface=true;RenderTrace.Log($"display {message:X}");
+        } // display or DWM reset
         return IntPtr.Zero;
     }
-    void RefreshContent(){
-        refreshSurface=false;
-        if(surface==null){ResetSurface(true);return;}
-        if(repairStage++==0){
-            try{surface.Rebuild(view);return;}
-            catch(Exception e)when(e is InvalidOperationException or System.ComponentModel.Win32Exception or System.Runtime.InteropServices.COMException){}
+    // Recovery must never start a new reveal. Revealed schedules CheckSurface,
+    // so re-entering the animation here previously generated an unbounded loop.
+    bool directFailed,needsLive,meshUnavailable;
+    int missedMeters,syncCount;
+    long nextMeterCheck;
+    DirectFrame? direct;
+    bool presenting=>direct!=null;
+    void StopDirect(){
+        CompositionTarget.Rendering-=SynchronizeFrame;
+        model.EndLive();studio.Live(false);
+        direct?.Dispose();direct=null;
+        missedMeters=0;
+    }
+    void SynchronizeFrame(object? sender,EventArgs args){
+        if(!Showing||surface?.Glass!=true||exiting){StopDirect();return;}
+        if(first.Waiting||direct==null)return;
+        try{
+            if(!Editing&&!meshUnavailable){
+                try{model.DrawLive();}
+                catch(Exception meshError)when(GraphicsFailure(meshError)||meshError is NotSupportedException){
+                    RenderTrace.Error("mesh fallback",meshError);
+                    meshUnavailable=true;model.EndLive();
+                }
+            }
+            view.UpdateLayout();
+            surface.Publish(direct,view);
+            syncCount++;
+        }catch(Exception e)when(GraphicsFailure(e)||e is NotSupportedException){
+            RenderTrace.Error("live frame",e);directFailed=true;StopDirect();
         }
-        ResetSurface(false);
+    }
+    void StartSync(){
+        if(presenting||surface?.Glass!=true||directFailed)return;
+        RenderTrace.Log("live rendering enabled");
+        direct=new DirectFrame();needsLive=true;studio.Live(true);
+        CompositionTarget.Rendering+=SynchronizeFrame;
+    }
+    Task inspection=Task.CompletedTask;
+    FrameCheck FrameToCheck(Surface current,bool logo,bool meters){
+        FrameworkElement? left=null,right=null;
+        if(meters&&current.Glass&&!Editing&&model.Settled&&!directFailed){
+            var data=ForDisplay(DateTime.UtcNow);
+            if(labels[0].Shown&&labels[0].Opacity>=.999&&data.Left.Level.HasValue)left=labels[0].Meter;
+            if(labels[1].Shown&&labels[1].Opacity>=.999&&data.Right.Level.HasValue)right=labels[1].Meter;
+        }
+        return current.Check(logo?Get<Border>("BrandMark"):null,left,right);
+    }
+    void QueueInspection(bool meters){
+        if(!inspection.IsCompleted||!Showing||first.Waiting||surface==null||repairStage>=2||exiting)return;
+        var check=FrameToCheck(surface,verifyFrames>0,meters);
+        if(!check.Empty)inspection=InspectAsync(surface,first.Presentations,check);
+    }
+    async Task InspectAsync(Surface current,int opening,FrameCheck check){
+        try{
+            var result=await Task.Run(check.Read);
+            // PrintWindow may finish after a tray click, a resize, a wake or
+            // an animation. Never repair a different surface with that result.
+            if(exiting||!Showing||first.Waiting||first.Presentations!=opening||surface!=current||
+               repairStage>=2||refreshSurface||check!=FrameToCheck(current,!check.Mark.IsEmpty,
+                                                               !check.Left.IsEmpty||!check.Right.IsEmpty))return;
+            RenderTrace.Log($"controls opening={opening} black={result.Black} batteries={result.Battery} sync={presenting}");
+            if(!check.Mark.IsEmpty)verifyFrames=result.Black.HasValue?0:Math.Max(0,verifyFrames-1);
+            if(result.Black==true){RecoverFrame(repairStage!=0||!current.Glass);return;}
+            if(!result.Battery.HasValue)return;
+            if(result.Battery.Value){missedMeters=0;nextMeterCheck=0;return;}
+            if(++missedMeters==2)StartSync();
+            if(missedMeters>5)nextMeterCheck=0;
+        }catch(Exception e)when(GraphicsFailure(e)||e is NotSupportedException){
+            RenderTrace.Error("controls inspection",e);
+        }
+    }
+    int renderCount,traceTicks;
+    void CountFrame(object? sender,EventArgs args){
+        renderCount++;
+        if(nextMeterCheck==0||Now<nextMeterCheck||first.Waiting||!Showing)return;
+        nextMeterCheck=Now+Stopwatch.Frequency/8;
+        QueueInspection(true);
+    }
+    void TraceOpening(){
+        CompositionTarget.Rendering-=CountFrame;
+        directFailed=false;missedMeters=0;renderCount=syncCount=0;traceTicks=10;nextMeterCheck=Now;
+        CompositionTarget.Rendering+=CountFrame;
     }
     void CheckSurface(){
-        if(exiting)return;
+        if(exiting||repairing)return;
+        if(traceTicks>0){
+            if(!Showing||--traceTicks==0){
+                CompositionTarget.Rendering-=CountFrame;
+                traceTicks=0;
+            }
+            RenderTrace.Log($"frames={renderCount} sync={syncCount} settled={model.Settled} labels={labels[0].Shown}/{labels[1].Shown} aap={aap.Active} waiting={first.Waiting} shown={Showing} cloak={first.Cloaked} opacity={view.Opacity} header={Get<Grid>("Header").IsVisible} glass={surface?.Glass} tier={RenderCapability.Tier>>16}");
+        }
         if(first.Stalled){
-            bool hide=first.Leaving;
-            first.Park();
-            if(hide){Product();return;}
-            ResetSurface(false);
-            first.RevealPlain(()=>{SetAnchor();Place();Render();});
-            return;
+            RenderTrace.Log($"stalled waiting={first.Waiting} entering={first.Entering}");
+            if(first.Leaving){first.Park();Product();return;}
+            RecoverFrame(true);return;
         }
         if(!Showing||first.Waiting||first.Entering)return;
-        if(first.Cloaked||view.Opacity<.99){
-            first.Park();first.Reveal(Get<Grid>("Body"),()=>{Place();Render();},false);
-            return;
+        if(repairStage>=2)return;
+        if(first.Cloaked||view.Opacity<.99){RecoverFrame(true);return;}
+        if(refreshSurface||surface==null||surface.Missing(Get<Grid>("Header"))){
+            RecoverFrame(repairStage!=0||surface?.Glass!=true);return;
         }
-        if(surface==null){
-            if(verifyFrames>0){verifyFrames=0;ResetSurface(false);Place();Render();}
-            return;
-        }
-        bool black=verifyFrames>0&&surface.BlackMark(Get<Border>("BrandMark"));
-        if(verifyFrames>0)verifyFrames--;
-        if(!black&&!refreshSurface&&!surface.Missing(Get<Grid>("Header"))){
-            if(verifyFrames==0)repairStage=0;
-            return;
-        }
-        first.Park();
-        if(black){
+        if(verifyFrames>0||traceTicks==1||missedMeters==1&&Now>=nextMeterCheck)
+            QueueInspection(nextMeterCheck!=0);
+    }
+    void RecoverFrame(bool software){
+        RenderTrace.Log($"recover software={software}");
+        if(repairing||exiting)return;
+        repairing=true;
+        try{
             refreshSurface=false;
-            ResetSurface(repairStage++==0);
-        }else RefreshContent();
-        first.Reveal(Get<Grid>("Body"),()=>{Place();Render();},false);
+            repairStage=software?2:1;
+            ResetSurface(!software);
+            if(surface?.Glass!=true)repairStage=2;
+            verifyFrames=2;
+            // Keep the host at its current position, visible and enabled.
+            // No cloak, fade or callback. Only the next timer tick may verify.
+            first.RevealPlain(()=>{Place();Render();});
+        }finally{repairing=false;}
     }
     internal void Present(){
+        RenderTrace.Log($"present showing={Showing} refresh={refreshSurface}");
         if(exiting)return;
         if(WindowState==WindowState.Minimized)WindowState=WindowState.Normal;
         if(first.Stalled)CheckSurface();
         if(!Showing){
+            repairStage=0;
             hover?.ParkPreview();
-            if(first.Parked&&(refreshSurface||surface?.Glass!=true||
-                parkedAt!=0&&Now-parkedAt>60L*Stopwatch.Frequency))RenewControls();
-            parkedAt=0;
+            // Age alone does not invalidate a parked window. Preserve the
+            // composited controls unless display or surface state actually changed.
+            if(first.Parked&&(refreshSurface||surface?.Glass!=true))RenewControls();
             SetAnchor();
-            first.Reveal(Get<Grid>("Body"),()=>{Place();Render();},options[4]==1&&SystemParameters.ClientAreaAnimation,()=>Activate());
+            TraceOpening();
+            first.Reveal(Get<Grid>("Body"),()=>{Place();Render();},false,()=>Activate());
         }else if(!first.Waiting){CheckSurface();if(!first.Waiting){Place();Activate();}}
 
     }
     void Conceal(){
+        RenderTrace.Log($"conceal");
         if(!Showing)return;
-        first.Dismiss(Animates,()=>{parkedAt=Now;Product();});
+        StopDirect();
+        first.Dismiss(Animates,Product);
         Get<Grid>("Home").BeginAnimation(OpacityProperty,null);
         Get<StackPanel>("Settings").BeginAnimation(OpacityProperty,null);
         Save();EndPreview();
@@ -432,13 +542,12 @@ internal sealed partial class Panel : Window
     }
     void Toggle()=>Toggle((Keyboard.Modifiers&ModifierKeys.Control)!=0);
     void Toggle(bool resetSizes){
+        RenderTrace.Log($"tray click showing={Showing} waiting={first.Waiting}");
         hover?.ParkPreview();
         if(resetSizes){ResetSizes();Present();return;}
+        if(Showing&&repairStage>=2&&!first.Stalled){Conceal();return;}
         if(Showing&&surface==null){
             first.Park();Present();return;
-        }
-        if(Showing&&!first.Waiting&&!first.Entering&&surface?.BlackMark(Get<Border>("BrandMark"))==true){
-            verifyFrames=2;CheckSurface();return;
         }
         if(first.Stalled||WindowState==WindowState.Minimized||Showing&&
            (refreshSurface||first.Waiting||first.Cloaked||surface?.Missing(Get<Grid>("Header"))==true)){
@@ -514,6 +623,11 @@ internal sealed partial class Panel : Window
     {
         var now=DateTime.UtcNow;
         var s=Reading(now);
+        var status=Text("BatteryStatus");
+        status.Visibility=connected&&batteryOffline.HasValue&&!s.HasBattery&&Btn("AudioStatus").Visibility!=Visibility.Visible
+            ?Visibility.Visible:Visibility.Collapsed;
+        if(status.Visibility==Visibility.Visible)
+            status.Text=now-batteryOffline.GetValueOrDefault()>TimeSpan.FromSeconds(90)?"Waiting for battery readings":"Connecting…";
         var cached=ForDisplay(now);
         ushort id=ProductId;
         string? friendly=DeviceName(id);
@@ -537,6 +651,7 @@ internal sealed partial class Panel : Window
             labels[1].Set(cached.Right,p.Open==true&&p.RightInside&&s.Right.Charging);
             labels[2].Set(cached.Case);labels[3].Set(cached.Unit);
         }
+        if(traceTicks>0)RenderTrace.Log($"data L={cached.Left.Level.HasValue} R={cached.Right.Level.HasValue} case={cached.Case.Level.HasValue} pose={DisplayPose}");
         Product();
         if(model.Settled&&Showing&&!Editing)PlaceLabels();
         int mode=options[3];

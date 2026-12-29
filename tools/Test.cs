@@ -11,6 +11,13 @@ using System.Threading.Tasks;
 using System.Diagnostics;
 
 namespace AirPulse;
+internal static class InspectControls
+{
+    internal static bool BlackMark(this Surface surface,FrameworkElement mark)=>
+        surface.Check(mark,null,null).Read().Black??throw new Exception("Cannot check logo");
+    internal static bool? MeterVisible(this Surface surface,FrameworkElement meter)=>
+        surface.Check(null,meter,null).Read().Battery;
+}
 internal sealed partial class Model
 {
     internal double LidProgress=>shut.Value;
@@ -284,6 +291,15 @@ internal sealed partial class Panel
         check(retry.Wait(1500)&&retry.Result==subscribe,"First wear survives pending status and requests missing battery");
         w.Dispose();server.Disconnect();
         check(ended.Wait(3000)&&!Read().HasBattery,"Pipe disconnect clears live readings");
+        done.Reset();
+        server.Dispose();
+        System.Threading.Thread.Sleep(1200);
+        using var restarted=new NamedPipeServerStream(name,PipeDirection.InOut,1,PipeTransmissionMode.Byte,PipeOptions.Asynchronous);
+        check(restarted.WaitForConnectionAsync().Wait(4000),"Reconnect to late battery service without user input");
+        var input=new StreamReader(restarted).ReadLineAsync();
+        var replay=System.Text.Encoding.UTF8.GetBytes("{\"type\":\"status\",\"aap_connected\":true,\"acl_handle\":44}\n{\"type\":\"aap_frame\",\"hex\":\""+battery+"\"}\n");
+        check(restarted.WriteAsync(replay,0,replay.Length).Wait(3000)&&input.Wait(3000)&&input.Result==subscribe,"Resubscribe when service is ready");
+        check(done.Wait(3000)&&Read().Left.Level==99,"Live AAP readings return after service startup");
     }
     internal void RunTests(){
         if(File.Exists(Config)){
@@ -786,15 +802,204 @@ internal sealed partial class Panel
         if(starts<7)throw new Exception("Missed scan");
     }
     [System.Runtime.InteropServices.DllImport("user32.dll")]static extern bool ShowWindow(IntPtr hwnd,int cmd);
+    [System.Runtime.InteropServices.DllImport("user32.dll")]static extern IntPtr WindowFromPoint(System.Drawing.Point p);
+    // Screen readback can itself make DWM repaint. Exercise the real reveal
+    // sequence separately, including a hide between submission and presentation.
+    internal async Task NoCapture(){
+        options[Preferences.Particles]=options[Preferences.Lighting]=0;
+        options[Preferences.MainScale]=800;
+        options[0]=100;options[1]=41;options[2]=0;
+        Topmost=true;
+        Get<Slider>("Blur").Value=41;
+        Apply();SetAnchor();first.Warm(Place);
+        first.Revealed+=()=>{verifyFrames=0;nextMeterCheck=0;};
+        for(int i=0;i<20;i++){
+            if(i==10)ResumeDisplay();
+            if(i%3==0){
+                Toggle(false);
+                Conceal();
+            }
+            if(!first.Invisible||first.Cloaked||!FrameRegion.Masked||!first.Parked)
+                throw new Exception("Hidden composition host lost");
+            Toggle(false);
+            var timeout=Stopwatch.StartNew();
+            while(first.Waiting&&timeout.ElapsedMilliseconds<1500)await Task.Delay(10);
+            await Task.Delay(120);
+            if(first.Waiting||first.Invisible||!Showing||first.LastFlush!=0||
+               first.Presentations!=i+1||surface?.Glass!=true||repairStage!=0)
+                throw new Exception($"Incomplete reveal {i} presents={first.Presentations} recovery={repairStage}");
+            Conceal();
+            await Task.Delay(60);
+        }
+        Console.WriteLine("OK 20 reveals without screen sampling, interrupted opens and simulated resume");
+    }
+    internal async Task GlassRace(){
+        options[Preferences.Particles]=options[Preferences.Lighting]=0;
+        options[Preferences.MainScale]=800;
+        options[Preferences.MainRound]=100;
+        options[0]=100;options[1]=41;options[2]=0;
+        Get<Slider>("Blur").Value=41;
+        Apply();SetAnchor();first.Warm(Place);
+        var r=WindowLayout.Rect(this);
+        var bars=new StackPanel{Orientation=Orientation.Horizontal};
+        for(int i=0;i<90;i++)bars.Children.Add(new Border{Width=9,Background=i%2==0?Brushes.LightGray:Brushes.DimGray});
+        var behind=new Window{WindowStyle=WindowStyle.None,ResizeMode=ResizeMode.NoResize,ShowInTaskbar=false,
+            Content=bars,Topmost=true,Width=650,Height=620,Background=Brushes.LightGray,ShowActivated=false};
+        behind.Show();WindowLayout.Move(behind,r.Right-810,r.Bottom-775);
+        Topmost=true;
+        await Task.Delay(300);
+        var mark=Get<Border>("BrandMark");
+        var logo=mark.PointToScreen(new Point(mark.ActualWidth/2,mark.ActualHeight/2));
+        int lx=(int)logo.X-r.Left,ly=(int)logo.Y-r.Top;
+        Console.WriteLine($"panel={r} logo={lx},{ly}");
+        int failures=0;
+        var icon=new System.Drawing.Rectangle(r.Right-120,r.Bottom+12,40,60);
+        // A static pattern alone cannot distinguish a valid blur from the
+        // previous opening's desktop. Change luminance while the panel is hidden.
+        bool quiet=false;
+        first.Revealed+=()=>{if(quiet){verifyFrames=0;nextMeterCheck=0;}};
+        for(int i=0;i<40;i++){
+            quiet=i%5==4;
+            int baseGray=i%2==0?106:22;
+            foreach(Border bar in bars.Children){
+                int value=baseGray+(bars.Children.IndexOf(bar)%2==0?104:0);
+                bar.Background=new SolidColorBrush(Color.FromRgb((byte)value,(byte)value,(byte)value));
+            }
+            await Task.Delay(70);
+            var hit=WindowFromPoint(new System.Drawing.Point(r.Left+lx,r.Top+ly));
+            if(!first.Invisible||hit!=new System.Windows.Interop.WindowInteropHelper(behind).Handle)
+                throw new Exception($"Parked window failed hit test hidden={first.Invisible} hit={hit}");
+            if(i%2==1){
+                TrayHover(icon);
+                await Task.Delay(100);
+                TrayHover(null);
+            }
+            var tick=Stopwatch.StartNew();
+            var values=Task.Run(()=>{
+                using var shot=new System.Drawing.Bitmap(r.Width,r.Height);
+                using var dc=System.Drawing.Graphics.FromImage(shot);
+                var data=new System.Collections.Generic.List<string>();
+                int errors=0,start=-1;
+                if(quiet)System.Threading.Thread.Sleep(250);
+                while(tick.ElapsedMilliseconds<500){
+                    dc.CopyFromScreen(r.Location,System.Drawing.Point.Empty,shot.Size);
+                    int peak=0,shadow=255;
+                    for(int x=lx-7;x<lx+7;x++){
+                        var v=shot.GetPixel(x,ly).R;
+                        peak=Math.Max(peak,v);shadow=Math.Min(shadow,v);
+                    }
+                    bool shown=peak>228&&shadow<40;
+                    int contrast=0,mean=0;
+                    foreach(var pos in new[]{(r.Width/2,ly),(40,r.Height*3/4),(r.Width-40,r.Height*3/4)}){
+                        int low=255,high=0;
+                        for(int x=pos.Item1-16;x<pos.Item1+16;x+=2){
+                            int v=shot.GetPixel(x,pos.Item2).R;
+                            high=Math.Max(v,high);low=Math.Min(v,low);mean+=v;
+                        }
+                        contrast=Math.Max(contrast,high-low);
+                    }
+                    mean/=48;
+                    if(shown&&start<0)start=(int)tick.ElapsedMilliseconds;
+                    if(shown&&(contrast>28||Math.Abs(mean-(baseGray+52))>18)||!shown&&start>=0)errors++;
+                    data.Add($"{tick.ElapsedMilliseconds}:{(shown?1:0)}/{mean}/{contrast}");
+                }
+                return (start,errors,data);
+            });
+            Toggle(false);
+            var frames=await values;
+            Console.WriteLine($"open {i} first={frames.start} errors={frames.errors} "+string.Join(" ",frames.data));
+            if(frames.start<0||frames.errors!=0)failures++;
+            Conceal();await Task.Delay(40+i%4*13);
+        }
+        behind.Close();
+        Console.WriteLine($"failed opens={failures}, presented={first.Presentations}");
+        if(first.Presentations!=40)throw new Exception("Missing presentation");
+        if(failures>0)throw new Exception("Incomplete first frames");
+    }
+    internal async Task GlassFrames(){
+        options[Preferences.Particles]=options[Preferences.Lighting]=0;
+        options[0]=58;options[1]=50;options[2]=24;
+        Get<Slider>("Blur").Value=50;
+        Apply();SetAnchor();first.Warm(Place);
+        var r=WindowLayout.Rect(this);
+        var bars=new StackPanel{Orientation=Orientation.Horizontal};
+        for(int i=0;i<30;i++)bars.Children.Add(new Border{Width=10,Background=i%2==0?Brushes.LightGray:Brushes.Gray});
+        var behind=new Window{WindowStyle=WindowStyle.None,ResizeMode=ResizeMode.NoResize,ShowInTaskbar=false,
+            Content=bars,Topmost=true,Width=220,Height=170,Background=Brushes.LightGray,ShowActivated=false};
+        behind.Show();WindowLayout.Move(behind,r.Left+r.Width/2-120,r.Top-36);
+        Topmost=true;
+        await Task.Delay(250);
+        Console.WriteLine($"panel={r} target={WindowLayout.Rect(behind)}");
+        for(int i=0;i<20;i++){
+            if(i==15)ResumeDisplay();
+            var tick=Stopwatch.StartNew();
+            var values=Task.Run(()=>{
+                using var strip=new System.Drawing.Bitmap(44,1);
+                using var dc=System.Drawing.Graphics.FromImage(strip);
+                var data=new System.Collections.Generic.List<string>();
+                while(tick.ElapsedMilliseconds<350){
+                    dc.CopyFromScreen(r.Left+r.Width/2-22,r.Top+28,0,0,strip.Size);
+                    int min=255,max=0,sum=0;
+                    for(int j=0;j<44;j++){int v=strip.GetPixel(j,0).R;min=Math.Min(min,v);max=Math.Max(max,v);sum+=v;}
+                    data.Add($"{tick.ElapsedMilliseconds}:{sum/44}/{max-min}");
+                }
+                return data;
+            });
+            Toggle(false);
+            var frames=await values;
+            Console.WriteLine($"open {i} "+string.Join(" ",frames));
+            // Gray bars behind the panel have high contrast. Once covered,
+            // neither an opaque frame nor the unblurred bars should reappear.
+            int stable=int.Parse(frames[frames.Count-1].Split(':','/')[1]);
+            if(stable<30||stable>140)throw new Exception("Test background unavailable");
+            bool seen=false;
+            foreach(var frame in frames){
+                var fields=frame.Split(':','/');
+                int mean=int.Parse(fields[1]),contrast=int.Parse(fields[2]);
+                if(mean<145)seen=true;
+                if(seen&&(Math.Abs(mean-stable)>5||contrast>8))throw new Exception("Backdrop flash: "+frame);
+            }
+            if(!Showing||first.Waiting)throw new Exception("Reveal did not complete");
+            Conceal();await Task.Delay(150);
+        }
+        behind.Close();
+    }
+    internal async Task LiveSpeed(){
+        Present();await Task.Delay(500);
+        connected=true;
+        track.Accept(new Sample(0x2027,new Cell(90,false),new Cell(80,false),new Cell(60,true)),1,-53,DateTime.UtcNow);
+        Render();await Task.Delay(900);
+        ResumeDisplay();await Task.Delay(700);
+        for(int i=0;i<4;i++){
+            if(i==1){
+                options[Preferences.MainScale]=700;
+                options[Preferences.Lighting]=options[Preferences.Particles]=0;Place();Product();
+            }
+            if(i==2)Settings(true);
+            if(i==3)Settings(false);
+            await Task.Delay(400);
+            var sw=Stopwatch.StartNew();
+            int initial=syncCount;
+            for(int k=0;k<4;k++){
+                if(i!=2)OnNative(new NativeMessage{Kind="ble_proximity",Hex="0719012720"+(k%2==0?"3596B550":"71969550")+new string('0',36)});
+                await Task.Delay(510);
+                if(!presenting||meshUnavailable||Editing!=(i==2))throw new Exception("Live UI stopped");
+                if(i!=2&&model.RightProgress!=(k%2==0?1:0))throw new Exception("Docking failed");
+                if(k<2)direct?.Snapshot($".build/live-{i}-{k}.png");
+            }
+            Console.WriteLine($"pass {i}: {(syncCount-initial)*1000.0/sw.ElapsedMilliseconds:F1} fps");
+        }
+        StopDirect();
+    }
     internal async System.Threading.Tasks.Task ExerciseWindow(){
         ShowActivated=false;
         async Task Ready(){
             var tick=Stopwatch.StartNew();
             while((this.first.Waiting||this.first.Entering)&&tick.ElapsedMilliseconds<2500)await Task.Delay(6);
-            if(this.first.Waiting||this.first.Cloaked||!Showing||this.first.LastFlush!=0||view.Opacity!=1)throw new Exception("Main frame not ready");
+            if(this.first.Waiting||this.first.Cloaked||!Showing||this.first.LastFlush!=0||view.Opacity!=1)throw new Exception($"Main frame not ready waiting={this.first.Waiting} cloaked={this.first.Cloaked} showing={Showing} flush={this.first.LastFlush} opacity={view.Opacity} count={renderCount}");
         }
         SetAnchor();this.first.Warm(Place);
-        if(Showing||!this.first.Cloaked||studio.Running)throw new Exception("Startup revealed a window");
+        if(Showing||!this.first.Invisible||studio.Running)throw new Exception("Startup revealed a window");
         hover=new HoverCard(model,options);hover.Prewarm();
         var hoverWindow=PresentationSource.FromVisual(hover.Visual());
         ContextFlyout.Prewarm();
@@ -803,10 +1008,10 @@ internal sealed partial class Panel
         Present();
         await Ready();
         Console.WriteLine("Tray raster size "+TrayDigits.Size()+" px");
-        Console.WriteLine($"Render tier {RenderCapability.Tier>>16}, fence={this.first.HasRenderFence}");
+        Console.WriteLine($"Render tier {RenderCapability.Tier>>16}");
         Conceal();await Task.Delay(45);Present();await Ready();
         if(this.first.Parked||!Showing)throw new Exception("Interrupted main exit");
-        if(!this.first.HasRenderFence||!studio.Running||studio.State!=LightState.Searching)throw new Exception("Initial state");
+        if(!studio.Running||studio.State!=LightState.Searching)throw new Exception("Initial state");
         if(surface==null)throw new Exception("Glass failed "+GlassError);
         Topmost=true;Activate();
         var oldTarget=(System.Windows.Interop.HwndSource)PresentationSource.FromVisual(view);
@@ -827,10 +1032,12 @@ internal sealed partial class Panel
         var oldSurface=surface;
         var oldControls=PresentationSource.FromVisual(view);
         ResumeDisplay();await Ready();
-        if(surface!=oldSurface||oldControls==PresentationSource.FromVisual(view)||surface.Missing(header))throw new Exception("Visible resume failed "+GlassError);
+        StopDirect();needsLive=false;
+        if(surface==null||surface==oldSurface||oldControls==PresentationSource.FromVisual(view)||surface.Missing(header))throw new Exception("Visible resume failed "+GlassError);
         Conceal();ResumeDisplay();
-        if(Showing||!this.first.Cloaked)throw new Exception("Sleep during dismiss reopened the window");
+        if(Showing||!this.first.Invisible)throw new Exception("Sleep during dismiss reopened the window");
         Toggle(false);ResumeDisplay();await Ready();
+        StopDirect();needsLive=false;
         if(surface==null||surface.Missing(header))throw new Exception("Resume during tray activation failed");
         Console.WriteLine("OK renewed controls on resume while visible, closing and reopening");
         Topmost=true;Activate();
@@ -842,7 +1049,7 @@ internal sealed partial class Panel
         await Task.Delay(180);
         if(!surface.BlackMark(mark)||surface.Missing(header))throw new Exception("Opaque black child was not detected");
         var broken=surface;
-        verifyFrames=2;CheckSurface();
+        verifyFrames=2;CheckSurface();await inspection;
         view.Children.Remove(black);
         await Ready();await Task.Delay(140);
         if(surface==null||surface==broken||surface.BlackMark(mark))throw new Exception("Black frame not restored");
@@ -851,12 +1058,26 @@ internal sealed partial class Panel
         Conceal();await Task.Delay(240);
         ResumeDisplay();ResumeDisplay();
         if(Showing||oldControls!=PresentationSource.FromVisual(view))throw new Exception("Hidden resume recreated graphics prematurely");
-        parkedAt=Now-61L*Stopwatch.Frequency;
         Toggle(false);await Ready();await Task.Delay(130);
-        if(surface!=priorSurface||oldControls==PresentationSource.FromVisual(view)||surface.BlackMark(mark))throw new Exception("Idle reveal failed");
+        if(surface==null||surface==priorSurface||oldControls==PresentationSource.FromVisual(view)||surface.BlackMark(mark))throw new Exception("Idle reveal failed");
         Console.WriteLine("OK black frame with intact hit testing and long-idle reopen");
-        this.first.Park();ResetSurface(false);
-        this.first.RevealPlain(()=>{Place();Render();});
+        // Hold the fault across recovery, including repeated verification
+        // callbacks, as occurred after overnight sleep.
+        StopDirect();needsLive=false;
+        var opened=this.first.Presentations;
+        view.Children.Add(black);
+        await Task.Delay(160);
+        verifyFrames=2;CheckSurface();
+        await Task.Delay(160);
+        CheckSurface();await Task.Delay(160);
+        var stable=PresentationSource.FromVisual(view);
+        for(int k=0;k<80;k++){
+            verifyFrames=2;CheckSurface();
+            if(this.first.Cloaked||this.first.Waiting||stable!=PresentationSource.FromVisual(view)||
+               this.first.Presentations!=opened)throw new Exception("Recovery loop");
+        }
+        view.Children.Remove(black);
+        Console.WriteLine("OK persistent black frame: stable software target, no repeated reveals");
         await Task.Delay(250);
         if(surface==null||surface.Glass||surface.Missing(header)||surface.BlackMark(mark))
             throw new Exception("No visible software controls after compositor failure");
@@ -930,10 +1151,37 @@ internal sealed partial class Panel
         if(studio.State!=LightState.Nearby)throw new Exception("Nearby should not consume connection pulse");
         connected=true;Render();
         if(studio.State!=LightState.Connected||labels[0].Shown)throw new Exception("Badge before camera");
-        await Task.Delay(515);CheckDiscs();
-        await Task.Delay(1435);CheckDiscs();
+        ResumeDisplay();await Ready();
+        int submitted=renderCount;
+        Console.WriteLine($"live renderer={presenting}");
+        await Task.Delay(515);if(!presenting)CheckDiscs();
+        await Task.Delay(1435);if(!presenting)CheckDiscs();
+        if(renderCount-submitted<4||!labels[1].Shown||!labels[0].Shown)throw new Exception("Resume stalled after initial presentation");
+        Console.WriteLine("OK frame progression and both battery badges after wake during camera motion");
         Console.WriteLine("OK round particles while orbiting, expanding and settling");
         if(!model.Settled||Math.Abs(model.Angle)>.01||!labels[0].Shown||labels[2].Opacity<.99)throw new Exception("Front view did not settle");
+        Topmost=true;Activate();
+        await Task.Delay(180);
+        bool MetersReady()=>surface!=null&&surface.MeterVisible(labels[0].Meter)==true&&surface.MeterVisible(labels[1].Meter)==true;
+        for(int retry=0;retry<6&&!MetersReady();retry++)await Task.Delay(90);
+        if(surface==null||!MetersReady()){
+            direct?.Snapshot(".build/missing-meters.png");
+            throw new Exception($"No battery pixels on screen L={surface?.MeterVisible(labels[0].Meter)} R={surface?.MeterVisible(labels[1].Meter)} bounds={WindowLayout.Rect(this)} Lpos={labels[0].Meter.PointToScreen(new Point())} Rpos={labels[1].Meter.PointToScreen(new Point())} sync={syncCount} active={IsActive}");
+        }
+        StopDirect();needsLive=false;
+        labels[0].Meter.Opacity=0;
+        await Task.Delay(200);
+        if(surface.MeterVisible(labels[0].Meter)!=false)throw new Exception("Missing battery pixels undetected");
+        QueueInspection(true);await inspection;
+        QueueInspection(true);await inspection;
+        labels[0].Meter.Opacity=1;
+        if(!presenting)throw new Exception("Stale target detection failed");
+        int before=renderCount;
+        await Task.Delay(1250);
+        Console.WriteLine($"Target sync: {syncCount} submissions, {renderCount-before} rendering events in 1.25s");
+        if(syncCount<15||renderCount-before<20||surface.MeterVisible(labels[0].Meter)!=true)throw new Exception("Hardware presentation failed");
+        StopDirect();needsLive=false;Topmost=false;
+        Console.WriteLine("OK controls meter verification and synchronized target");
         double yL=labels[0].Attached.Y,yR=labels[1].Attached.Y;
         void Physical(string body)=>OnNative(new NativeMessage{Kind="ble_proximity",Hex="0719012720"+body+new string('0',36)});
         Physical("3596B550");await Task.Delay(440);
@@ -1031,11 +1279,15 @@ internal sealed partial class Panel
         if(model.Settled||labels[0].Shown)throw new Exception("Interrupted transition showed a stale badge");
         Click("Close");
         await Task.Delay(45);
-        if(!this.first.Leaving||view.Opacity<=0||view.Opacity>=1)throw new Exception("No main hide transition");
+        if(this.first.Leaving||!this.first.Invisible||view.Opacity!=1)throw new Exception("Main hide left a faded frame");
         await Task.Delay(170);
-        if(Showing||!this.first.Cloaked||studio.Running)throw new Exception("Hide failed");
+        if(Showing||!this.first.Invisible||studio.Running)throw new Exception("Hide failed");
         Present();await Ready();
         if(!scene.IsVisible)throw new Exception("Reopen failed");
+        // Screenshot encoding can exceed the popup timer on a busy machine.
+        // Lifetime is tested separately below. Keep this layout fixture alive.
+        int previousTimeout=options[Preferences.PopupSeconds];
+        options[Preferences.PopupSeconds]=60;
         Click("Gear");Click("Tab1");Click("Pos3");
         await System.Threading.Tasks.Task.Delay(380);
         if(popup==null||!popup.HasGlass||!popup.Displayed||!popup.IsVisible||popup.HasCase)throw new Exception("Stale case must collapse in popup preview");
@@ -1071,7 +1323,8 @@ internal sealed partial class Panel
         Shot(popup,"buds");
         popup.Update(new Sample(0x2027,new Cell(100,false),new Cell(100,false),new Cell(18,true)));
         await System.Threading.Tasks.Task.Delay(180);
-        if(!popup.HasCase||popup.Geometry().width<=rect.width)throw new Exception("Case expansion");
+        if(!popup.Displayed||!popup.HasCase||popup.Geometry().width<=rect.width)
+            throw new Exception($"Case expansion visible={popup.Displayed} case={popup.HasCase} {rect.width}->{popup.Geometry().width}");
         Shot(popup,"popup");
         popup.Update(new Sample(0x2027,new Cell(80,true),new Cell(70,false),new Cell(30,false),Pose:new CasePose(true,true,false)));
         await Task.Delay(120);Shot(popup,"popup-charging");
@@ -1081,6 +1334,7 @@ internal sealed partial class Panel
         await Task.Delay(130);Shot(popup,"popup-largest");
         options[Preferences.NumberSize+1]=options[Preferences.TextSize+1]=100;
         options[Preferences.NumberFont+1]=0;
+        options[Preferences.PopupSeconds]=previousTimeout;
         popup.OutsidePress(new System.Drawing.Point(1,1));
         if(popup.Displayed||popup.Listening)throw new Exception("Outside click did not detach immediately");
         await System.Threading.Tasks.Task.Delay(270);
@@ -1279,11 +1533,12 @@ internal sealed partial class Panel
         for(int i=0;i<32;i++){
             if(i%2==0){Toggle(false);Toggle(false);}
             Toggle(false);
-            if(!this.first.Cloaked ||!this.first.Waiting)throw new Exception("Visible before ready");
+            if(view.Opacity!=1||view.HasAnimatedProperties)throw new Exception("Main content must be opaque before presentation");
+            if(!this.first.Invisible ||!this.first.Waiting)throw new Exception("Visible before ready");
             await Ready();
             if(child!=PresentationSource.FromVisual(view)||!studio.Running)throw new Exception("Lost surface or stopped lighting");
             Toggle(false);await Task.Delay(180);
-            if(!this.first.Cloaked||studio.Running)throw new Exception("Park failed");
+            if(!this.first.Invisible||studio.Running)throw new Exception("Park failed");
         }
         if(this.first.Presentations-started!=32)throw new Exception("Stale callback");
         Console.WriteLine($"32 guarded reveals and 16 cancelled opens, one child HWND, {stress.ElapsedMilliseconds} ms");
@@ -1333,7 +1588,7 @@ internal sealed partial class Panel
             if(Showing||selections!=4)throw new Exception("Stale tray callback suppressed a new gesture");
             Console.WriteLine("OK simulated shell enter, leave, missing-close guard and duplicate click pairs");
         }
-        Console.WriteLine("OK scale previews, reset, cloaked first frames, tray registration");
+        Console.WriteLine("OK scale previews, reset, covered first frames, tray registration");
         hover.Close();previewMenu.Close();
         exiting=true;popup.Close();menu.Close();surface.Dispose();Close();
         Console.WriteLine("OK live compositor, all 101 blur levels, orbit, front view, delayed badges, hide and reopen");
@@ -1401,9 +1656,9 @@ static class Test
             if(args.Length>0&&args[0]=="--lid")return CaseProbe(args.Length>1&&args[1]=="passive");
             var app=new Application{ShutdownMode=ShutdownMode.OnExplicitShutdown};
             var p=new Panel(true);
-            if(args.Length>0&&(args[0]=="--window"||args[0]=="--profile"||args[0]=="--identity")){
+            if(args.Length>0&&(args[0]=="--nocapture"||args[0]=="--race"||args[0]=="--glassframes"||args[0]=="--speed"||args[0]=="--window"||args[0]=="--profile"||args[0]=="--identity")){
                 app.Dispatcher.BeginInvoke(new Action(async()=>{
-                    try{if(args[0]=="--identity")await p.IdentityTest();else if(args[0]=="--profile")await p.Profile();else await p.ExerciseWindow();app.Shutdown(0);}
+                    try{if(args[0]=="--nocapture")await p.NoCapture();else if(args[0]=="--race")await p.GlassRace();else if(args[0]=="--glassframes")await p.GlassFrames();else if(args[0]=="--speed")await p.LiveSpeed();else if(args[0]=="--identity")await p.IdentityTest();else if(args[0]=="--profile")await p.Profile();else await p.ExerciseWindow();app.Shutdown(0);}
                     catch(Exception e){Console.WriteLine(e);app.Shutdown(1);}
                 }));
                 return app.Run();

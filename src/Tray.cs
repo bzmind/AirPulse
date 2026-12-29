@@ -36,6 +36,7 @@ internal sealed class Tray : IDisposable
     readonly HwndSource source;
     readonly Action toggle,menu;
     internal Action? ShellPopup;
+    internal Action<bool>? PowerChanged;
     readonly Action<Rectangle?> hover;
     readonly DispatcherTimer watch=new(){Interval=TimeSpan.FromMilliseconds(85)};
     readonly DispatcherTimer retry=new(){Interval=TimeSpan.FromSeconds(2)};
@@ -137,6 +138,10 @@ internal sealed class Tray : IDisposable
     }
     IntPtr Receive(IntPtr hwnd,int message,IntPtr wp,IntPtr lp,ref bool handled){
         if(disposed)return IntPtr.Zero;
+        if(message==0x218){ // WM_POWERBROADCAST, including automatic resume
+            long code=wp.ToInt64();
+            if(code==4||code==7||code==18)PowerChanged?.Invoke(code==4);
+        }
         if(message==created){StopHover();pixelSize=0;registered=false;Publish();return IntPtr.Zero;}
         if(message==0x7e||message==0x2e0||message==0x1a)pixelSize=0;
         if(message!=Callback)return IntPtr.Zero;

@@ -5,7 +5,7 @@ using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Threading;
-using System.Reflection;
+using System.Diagnostics;
 using System.Threading.Tasks;
 using Rectangle=System.Drawing.Rectangle;
 
@@ -51,10 +51,25 @@ internal sealed class FirstFrame
     [DllImport("dwmapi.dll")]static extern int DwmFlush();
     [DllImport("user32.dll")]static extern bool EnableWindow(IntPtr hwnd,bool enabled);
     [DllImport("dwmapi.dll")]static extern int DwmGetWindowAttribute(IntPtr hwnd,int attr,out int value,int size);
+    internal bool Invisible=>!host.IsVisible||host is Panel p&&p.FrameRegion.Masked||Cloaked;
+    bool Cover(){
+        if(host is Panel p&&p.FrameRegion.Mask(hwnd))return true;
+        return Cloak(1);
+    }
+    bool Uncover(){
+        if(host is Panel p){
+            if(!p.FrameRegion.Reveal(hwnd))return false;
+            if(!Cloaked)return true;
+        }
+        return Cloak(0)||!Cloaked;
+    }
     readonly Window host;
     readonly FrameworkElement root;
     readonly Func<Surface?> surface;
-    readonly Action? completeRender;
+    readonly DispatcherTimer frameWatch;
+    long lastFrame;
+    int requests;
+    bool submitted;
     IntPtr hwnd;
     int ticket;
     bool closed,parked;
@@ -64,37 +79,73 @@ internal sealed class FirstFrame
     internal bool Stalled=>(Waiting||Entering||Leaving)&&
         System.Diagnostics.Stopwatch.GetTimestamp()-started>2*System.Diagnostics.Stopwatch.Frequency;
     internal bool Parked=>parked;
-    internal bool HasRenderFence=>completeRender!=null;
     internal int Presentations {get;private set;}
     internal int LastFlush {get;private set;}
     internal bool Cloaked=>hwnd!=IntPtr.Zero&&DwmGetWindowAttribute(hwnd,14,out var mask,4)==0&&(mask&1)!=0;
     internal FirstFrame(Window window,FrameworkElement content,Func<Surface?> surface){
         host=window;root=content;this.surface=surface;
-        completeRender=FindRenderFence(host.Dispatcher);
+        frameWatch=new DispatcherTimer(DispatcherPriority.Background,host.Dispatcher);
+        frameWatch.Tick+=Watch;
         host.IsVisibleChanged+=(_,_)=>{if(!host.IsVisible)Cancel();};
         host.Closed+=(_,_)=>{closed=true;Cancel();};
     }
-    // Framework 4.8 has no public WPF present callback. CompleteRender drains
-    // pending interlocked presents and synchronizes the WPF render channel.
-    static Action? FindRenderFence(Dispatcher dispatcher){
-        try{
-            const BindingFlags flags=BindingFlags.NonPublic|BindingFlags.Public;
-            var type=typeof(CompositionTarget).Assembly.GetType("System.Windows.Media.MediaContext");
-            var context=type?.GetMethod("From",flags|BindingFlags.Static)?.Invoke(null,new object[]{dispatcher});
-            var method=type?.GetMethod("CompleteRender",flags|BindingFlags.Instance);
-            return context==null||method==null?null:(Action)Delegate.CreateDelegate(typeof(Action),context,method);
-        }catch(Exception){return null;}
+    // Observe the actual WPF frame stream. When the dispatcher is alive but
+    // vsync scheduling has stopped, request another pass via the public event.
+    // Avoid MediaContext.CompleteRender: it drains the shared WPF render channel.
+    void StartWatch(){
+        StopWatch();
+        lastFrame=Stopwatch.GetTimestamp();
+        frameWatch.Interval=TimeSpan.FromMilliseconds(80);
+        CompositionTarget.Rendering+=Frame;
+        frameWatch.Start();
     }
-    bool Cloak(int value)=>hwnd!=IntPtr.Zero&&DwmSetWindowAttribute(hwnd,13,ref value,4)==0;
+    void StopWatch(){
+        frameWatch.Stop();
+        CompositionTarget.Rendering-=Frame;
+        requests=0;
+    }
+    void Frame(object? sender,EventArgs args){
+        lastFrame=Stopwatch.GetTimestamp();
+    }
+    void Watch(object? sender,EventArgs args){
+        if(closed||parked||!host.IsVisible){StopWatch();return;}
+        var elapsed=(Stopwatch.GetTimestamp()-lastFrame)*1000.0/Stopwatch.Frequency;
+        if(elapsed<(requests==0?75:14)){
+            if(requests!=0){
+                Trace($"normal cadence restored after {requests} requests");
+                requests=0;frameWatch.Interval=TimeSpan.FromMilliseconds(80);
+            }
+            return;
+        }
+        if(++requests==1){
+            Trace($"frame gap {elapsed:F0}ms");
+            frameWatch.Interval=TimeSpan.FromMilliseconds(16);
+        }
+        CompositionTarget.Rendering-=Frame;
+        CompositionTarget.Rendering+=Frame;
+        root.InvalidateVisual();
+    }
+    void Trace(string step){
+        if(host is Panel)RenderTrace.Log($"frame={ticket} {step} opacity={root.Opacity} parked={parked}");
+    }
+    bool Cloak(int value){
+        if(hwnd==IntPtr.Zero)return false;
+        int hr=DwmSetWindowAttribute(hwnd,13,ref value,4);
+        Trace($"cloak={value} hr={hr:X8}");
+        return hr==0;
+    }
     void Prepare(Action place,double opacity){
         Cancel();
         hwnd=new WindowInteropHelper(host).EnsureHandle();
         int yes=1;DwmSetWindowAttribute(hwnd,3,ref yes,4);
-        bool covered=Cloak(1);
+        bool covered=Cover();
         EnableWindow(hwnd,true);
         root.BeginAnimation(UIElement.OpacityProperty,null);
-        // Keep 3D geometry renderable while cloaked: WPF can skip a zero-alpha subtree.
-        root.Opacity=covered?opacity:.01;
+        // Keep 3D geometry renderable while covered: WPF can skip a zero-alpha subtree.
+        // The main window must be complete on the first submitted frame.
+        // Its visibility is controlled by the HWND, independent of the WPF animation clock.
+        root.Opacity=host is Panel?1:covered?opacity:.01;
+        Trace("prepare");
         place();
         if(!host.IsVisible){host.Show();place();}
         host.UpdateLayout();root.UpdateLayout();root.InvalidateVisual();
@@ -106,6 +157,7 @@ internal sealed class FirstFrame
     internal event Action? Revealed;
     internal bool Open=>host.IsVisible&&!Parked&&!Leaving;
     internal void Reveal(UIElement body,Action place,bool motion,Action? ready=null){
+        if(host is Panel)motion=false;
         body.RenderTransform=slide;
         bool resume=Leaving;
         Leaving=false;
@@ -139,17 +191,27 @@ internal sealed class FirstFrame
         if(!Open)return;
         Leaving=true;
         void Finish(){Park();stopped();}
-        if(Waiting){Finish();return;}
+        if(host is Panel||Waiting){Finish();return;}
         Transition(false,motion,Finish);
     }
     internal void Warm(Action place){
         if(closed||host.IsVisible)return;
         Prepare(place,1);
         Park();
+        if(host is Panel&&surface() is Surface material)Prime(material);
+    }
+    async void Prime(Surface material){
+        // Do the initial composition commit during hidden startup. This
+        // never changes window visibility or reveals a stale first frame.
+        try{await material.CommitAsync();}
+        catch(Exception e)when(e is COMException or InvalidOperationException or OperationCanceledException){
+            RenderTrace.Error("backdrop warmup",e);
+        }
     }
     internal void Park(){
         ++revision;Cancel();parked=true;Leaving=Entering=false;
-        if(!Cloak(1)&&host.IsVisible)host.Hide();
+        if(!Cover()&&host.IsVisible)host.Hide();
+        if(host is Panel)surface()?.ParkGlass();
         if(hwnd!=IntPtr.Zero)EnableWindow(hwnd,false);
         root.BeginAnimation(UIElement.OpacityProperty,null);
         slide.BeginAnimation(TranslateTransform.YProperty,null);
@@ -159,6 +221,10 @@ internal sealed class FirstFrame
         parked=false;
         Prepare(place,fade?.015:1);
         started=System.Diagnostics.Stopwatch.GetTimestamp();
+        StartWatch();
+        // A previously committed backdrop at the same bounds is already
+        // ready. Still submit fresh WPF content and wait for DWM on every open.
+        submitted=surface()?.Prepared==true;
         ready=reveal;
         CompositionTarget.Rendering+=Rendered;
     }
@@ -168,11 +234,20 @@ internal sealed class FirstFrame
         root.BeginAnimation(UIElement.OpacityProperty,null);root.Opacity=1;
         EnableWindow(hwnd,true);
         if(!host.IsVisible)host.Show();
+        StartWatch();
         place();host.UpdateLayout();root.UpdateLayout();root.InvalidateVisual();
-        if(!Cloak(0)&&Cloaked){host.Hide();host.Show();Cloak(0);}
+        if(!Uncover())Trace("native reveal failed");
     }
     void Rendered(object? sender,EventArgs args){
+        // Rendering fires before submission. Observe the next pass before
+        // synchronizing the separate glass composition target with DWM.
+        if(!submitted){
+            submitted=true;
+            Trace("first render pass");
+            return;
+        }
         CompositionTarget.Rendering-=Rendered;
+        Trace("rendered");
         int n=ticket;
         // Run after WPF has returned from the render pass and submitted changes.
         host.Dispatcher.BeginInvoke(DispatcherPriority.Loaded,new Action(()=>Commit(n)));
@@ -181,10 +256,12 @@ internal sealed class FirstFrame
     async void Commit(int n){
         if(!Active(n))return;
         try{
-            completeRender?.Invoke();
+            Trace("WPF submitted");
             var glass=surface();
-            if(glass!=null)await glass.CommitAsync();
+            if(glass!=null)await glass.CommitAsync(host is Panel);
+            Trace("composition committed");
         }catch(Exception e)when(e is COMException||e is InvalidOperationException||e is OperationCanceledException){
+            RenderTrace.Error("commit",e);
             if(Active(n))Retry();
             return;
         }
@@ -192,19 +269,20 @@ internal sealed class FirstFrame
         // DwmFlush blocks up to the compositor's next Present. Keep input responsive.
         int result=await Task.Run(()=>DwmFlush());
         if(!Active(n))return;
-        LastFlush=result;
-        if(result<0||(!Cloak(0)&&Cloaked)){
+        LastFlush=result;Trace($"flush hr={result:X8}");
+        if(result<0||!Uncover()){
             // Do not open on a failed present. Wait for a new rendering submission.
             Retry();return;
         }
         var callback=ready;
-        ready=null;Presentations++;
+        ready=null;Presentations++;Trace("presented");
         callback?.Invoke();
     }
     void Retry(){
         root.InvalidateVisual();CompositionTarget.Rendering+=Rendered;
     }
     internal void Cancel(){
+        StopWatch();
         ++ticket;ready=null;
         CompositionTarget.Rendering-=Rendered;
     }

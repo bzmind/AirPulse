@@ -1,5 +1,4 @@
 using System;
-using System.Diagnostics;
 using System.IO;
 using System.Windows;
 namespace AirPulse;
@@ -34,39 +33,21 @@ internal sealed partial class Panel
         PreviewSample(now,ref sample);
         return sample;
     }
-    async void RecoverBattery(){
-        var button=Btn("RecoverBattery");
-        if(!button.IsEnabled||aap.Active)return;
-        button.IsEnabled=false;
-        try{
-            using var svc=new System.ServiceProcess.ServiceController("AirPodsHci");
-            if(svc.Status!=System.ServiceProcess.ServiceControllerStatus.Stopped){
-                MessageBox.Show("The battery service is already running or starting. Check AirPods Bluetooth in Windows Services if readings do not return.","AirPulse");
-                return;
-            }
-            if(MessageBox.Show("Starting the battery service may briefly disconnect Bluetooth devices. Continue?","AirPulse",
-                MessageBoxButton.YesNo,MessageBoxImage.Question,MessageBoxResult.No)!=MessageBoxResult.Yes)return;
-            using var process=Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory,"sc.exe"),"start AirPodsHci"){
-                UseShellExecute=true,Verb="runas",WindowStyle=ProcessWindowStyle.Hidden});
-            await System.Threading.Tasks.Task.Run(()=>{
-                process.WaitForExit();
-                svc.WaitForStatus(System.ServiceProcess.ServiceControllerStatus.Running,TimeSpan.FromSeconds(35));
-            });
-        }catch(System.ComponentModel.Win32Exception e)when(e.NativeErrorCode==1223){}
-        catch(Exception){if(!exiting)MessageBox.Show("Could not start the battery service. Check AirPods Bluetooth in Windows Services.","AirPulse");}
-        finally{button.IsEnabled=true;}
-    }
+    DateTime? batteryOffline;
     int? lastReason;
     void OnNative(NativeMessage m){
         if(exiting)return;
         var now=DateTime.UtcNow;
         if(m.Kind=="offline"){
-            Btn("AudioStatus").Visibility=Visibility.Collapsed;
-            Btn("RecoverBattery").Visibility=Visibility.Visible;
+            batteryOffline??=now;
+            RenderTrace.Log("waiting for battery feed");
+            Render();
             return;
         }
         if(m.Kind=="status"){
-            Btn("RecoverBattery").Visibility=Visibility.Collapsed;
+            bool back=batteryOffline.HasValue;
+            batteryOffline=null;
+            if(back)RenderTrace.Log("battery feed restored");
             if(m.Reason!=lastReason){
                 lastReason=m.Reason;
                 // Only retain the last reported controller code, never addresses or packets.
@@ -75,7 +56,8 @@ internal sealed partial class Panel
                     catch(IOException){}catch(UnauthorizedAccessException){}
                 });
             }
-            if(aap.Status(m)){
+            if(aap.Status(m)||back){
+                RenderTrace.Log($"AAP active={aap.Active}");
                 if(!aap.Active)notification?.Dismiss();
                 Render();
             }

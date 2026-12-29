@@ -136,9 +136,9 @@
     <Button Name="AudioStatus" Panel.ZIndex="101" Visibility="Collapsed" VerticalAlignment="Bottom"
             Margin="0,0,0,12" Width="248" FontFamily="Segoe UI" FontSize="13" Background="#EA202020"
             Content="Audio unavailable  ·  Sound settings" ToolTip="Windows has no active playback output for these AirPods."/>
-    <Button Name="RecoverBattery" Panel.ZIndex="101" Visibility="Collapsed" VerticalAlignment="Bottom"
-            Margin="0,0,0,12" Width="218" FontFamily="Segoe UI" FontSize="13" Background="#EA202020"
-            Content="Start battery service" ToolTip="Starting the service may briefly interrupt Bluetooth."/>
+    <TextBlock Name="BatteryStatus" Panel.ZIndex="101" Visibility="Collapsed"
+               HorizontalAlignment="Center" VerticalAlignment="Bottom" Margin="0,0,0,14"
+               Foreground="#E8E8E8" FontSize="13" IsHitTestVisible="False"/>
    </Grid>
   </Grid>
   <StackPanel Grid.Row="1" Name="Settings" Visibility="Collapsed" Margin="2,16,2,10">
